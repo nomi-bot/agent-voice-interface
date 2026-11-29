@@ -375,8 +375,8 @@ class GeminiLiveProvider:
         self._recovery: asyncio.Task[bool] | None = None
         self.resume_attempts = 0
         self.resumed_connections = 0
-        self._tool_fence = False
-        self._tool_writes = 0
+        self._checkpoint_fenced = False
+        self._control_writes = 0
         self._uplink = _ChunkQueue(max_uplink_chunks)
         self._events = _EventQueue(max_audio_events, max_control_events)
         self._resampler = StreamingResampler(output_rate_hz, AVIP_SAMPLE_RATE_HZ)
@@ -473,14 +473,14 @@ class GeminiLiveProvider:
         if self.tool_behavior == "NON_BLOCKING":
             response["scheduling"] = "WHEN_IDLE"
         failure: str | None = None
-        self._tool_writes += 1
+        self._control_writes += 1
         try:
             await self._session.send_tool_response(function_responses=response)  # type: ignore[attr-defined]
         except Exception as exc:
             self._pending_tools[call_id] = name
             failure = await self._fail(exc)
         finally:
-            self._tool_writes -= 1
+            self._control_writes -= 1
         if failure is not None:
             raise ProviderSessionError(failure)
 
@@ -506,6 +506,10 @@ class GeminiLiveProvider:
         # require a second turn_complete.
         if self._suppress_audio or not self._emitted_audio:
             return
+        # The server may have consumed a cancellation even if its write
+        # fails. Never resume from a checkpoint preceding that ambiguity.
+        self._resume_handle = None
+        self._checkpoint_fenced = True
         self._hold_generation()
         self._events.push_control(
             VoiceEvent(
@@ -514,10 +518,13 @@ class GeminiLiveProvider:
             )
         )
         failure: str | None = None
+        self._control_writes += 1
         try:
             await self._session.send_client_content(turns=None, turn_complete=True)  # type: ignore[attr-defined]
         except Exception as exc:
             failure = await self._fail(exc)
+        finally:
+            self._control_writes -= 1
         if failure is not None:
             raise ProviderSessionError(failure)
 
@@ -748,8 +755,8 @@ class GeminiLiveProvider:
             if status is not None:
                 self._interaction_status = status
             if getattr(content, "turn_complete", False):
-                if not self._pending_tools and not self._tool_writes:
-                    self._tool_fence = False
+                if not self._pending_tools and not self._control_writes:
+                    self._checkpoint_fenced = False
                 transcript = getattr(content, "output_transcription", None)
                 text = getattr(transcript, "text", None) if transcript is not None else None
                 self._release_generation()
@@ -830,7 +837,7 @@ class GeminiLiveProvider:
             )
             return
         self._resume_handle = None
-        self._tool_fence = True
+        self._checkpoint_fenced = True
         self._pending_tools[call_id] = name
         self._events.push_control(
             VoiceEvent(
@@ -847,8 +854,8 @@ class GeminiLiveProvider:
         if getattr(update, "resumable", False) is True:
             self.resumption_updates += 1
             handle = getattr(update, "new_handle", None)
-            if (self._resumption_enabled and not self._tool_fence and not self._pending_tools
-                    and not self._tool_writes and isinstance(handle, str) and 0 < len(handle) <= 8192):
+            if (self._resumption_enabled and not self._checkpoint_fenced and not self._pending_tools
+                    and not self._control_writes and isinstance(handle, str) and 0 < len(handle) <= 8192):
                 self._resume_handle = handle
 
     async def _fail(self, exc: BaseException) -> str:

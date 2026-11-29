@@ -88,7 +88,7 @@ accessible to an authorized owner.
 
 Audio queued during the gap is discarded. Playback receives an interruption
 boundary. The adapter never replays audio, text turns, or tool responses.
-A tool call fences checkpoint reuse until its reply has settled, its turn
+A tool call or response cancellation fences checkpoint reuse until its write has settled, its turn
 has completed and a fresh resumable checkpoint arrives. A pending or
 uncertain tool reply closes the voice session on loss. The upstream checkpoint
 represents server-confirmed context. Speech sent after that checkpoint may be

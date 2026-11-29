@@ -245,3 +245,26 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
             reconnect.assert_awaited_once_with("fresh-after-tool")
             self.assertEqual(len(old.tools), 1)
             self.assertEqual(new.tools, [])
+
+    async def test_uncertain_cancel_write_disallows_recovery_to_the_pre_cancel_checkpoint(self):
+        from avi.providers.gemini_live import ProviderSessionError
+        provider, old = await self.provider()
+        await old.push(update("before-cancel"))
+        await old.push(_audio_message(_pcm(1, 480)))
+        self.assertEqual((await anext(provider.events())).kind, "audio")
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def stall(**kwargs):
+            entered.set()
+            await release.wait()
+            raise BrokenPipeError()
+        with patch.object(old, "send_client_content", stall), patch.object(provider, "_open_socket", AsyncMock()) as reconnect:
+            cancel = asyncio.create_task(provider.cancel_response())
+            try:
+                await asyncio.wait_for(entered.wait(), 1)
+                await old.push(update("during-cancel", away=True))
+                await until(lambda: provider._state == "closed")
+                reconnect.assert_not_awaited()
+            finally:
+                release.set()
+                with self.assertRaises(ProviderSessionError):
+                    await cancel
