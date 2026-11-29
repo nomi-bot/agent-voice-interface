@@ -67,6 +67,7 @@ class HermesCapabilities:
     progress: bool = False
     cancellation: bool = False
     correlation_lookup: bool = False
+    incremental_progress: bool = False
 
 
 @dataclass(frozen=True)

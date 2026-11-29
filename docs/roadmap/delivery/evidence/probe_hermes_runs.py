@@ -25,6 +25,9 @@ SUCCESS = "Return the fixed marker AVI_JEV26_OK."
 APPROVAL = "Exercise the approval denial fixture."
 CANCEL = "Exercise the stop fixture."
 CRASH = "Exercise the lost receipt fixture."
+PROGRESS = "Exercise the streamed progress fixture."
+PROGRESS_PREFIX = "Working through the synthetic fixture. " * 8
+PROGRESS_RESULT = PROGRESS_PREFIX + "AVI_JEV26_OK"
 RUNS = "/v1/runs"
 HTTP_TIMEOUT = 10
 SETTLE_TIMEOUT = 30
@@ -41,12 +44,15 @@ class ModelHandler(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         messages = request["messages"]
         user_text = next((m.get("content") for m in reversed(messages) if m["role"] == "user"), "")
-        if user_text not in {SUCCESS, APPROVAL, CANCEL, CRASH}:
+        if user_text not in {SUCCESS, APPROVAL, CANCEL, CRASH, PROGRESS}:
             self.send_error(400)
             return
         with self.server.lock:
             self.server.calls[user_text] += 1
             self.server.tool_counts[user_text] = len(request.get("tools") or [])
+        if user_text == PROGRESS:
+            self.stream_partial_then_wait(request)
+            return
         if user_text in self.server.release:
             self.server.entered[user_text].set()
             self.server.release[user_text].wait(SETTLE_TIMEOUT * 2)
@@ -88,6 +94,32 @@ class ModelHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def stream_partial_then_wait(self, request):
+        if not request.get("stream"):
+            self.send_error(400, "The streaming fixture requires streamed completions")
+            return
+
+        def frame(delta, finish=None):
+            return b"data: " + json.dumps({
+                "id": "chatcmpl-avi-sse", "object": "chat.completion.chunk", "model": MODEL,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+            }).encode() + b"\n\n"
+
+        first = frame({"role": "assistant", "content": PROGRESS_PREFIX})
+        last = frame({"content": "AVI_JEV26_OK"}) + frame({}, "stop") + b"data: [DONE]\n\n"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(first) + len(last)))
+        self.end_headers()
+        try:
+            self.wfile.write(first)
+            self.wfile.flush()
+            self.server.entered[PROGRESS].set()
+            if self.server.release[PROGRESS].wait(SETTLE_TIMEOUT * 2):
+                self.wfile.write(last)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
 
 @contextmanager
 def model_server():
@@ -96,7 +128,7 @@ def model_server():
         server.calls = Counter()
         server.tool_counts = {}
         server.denial_seen = threading.Event()
-        server.entered = {text: threading.Event() for text in (CANCEL, CRASH)}
+        server.entered = {text: threading.Event() for text in (CANCEL, CRASH, PROGRESS)}
         server.release = {text: threading.Event() for text in server.entered}
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()

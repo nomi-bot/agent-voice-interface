@@ -159,6 +159,20 @@ class RunReplay:
 
 
 @dataclass(frozen=True)
+class StreamTarget:
+    run_id: str
+    handle: str = field(repr=False)
+    scope: str = field(repr=False)
+    after: int
+
+
+@dataclass(frozen=True)
+class StreamBatch:
+    cursor: int
+    labels: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class Observation:
     handle: str = field(repr=False)
     state: AgentRunState
@@ -249,6 +263,10 @@ class SQLiteRunStore:
                 db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
             elif version != _SCHEMA_VERSION:
                 raise ValueError("Unsupported durable-run database schema")
+            db.execute("""CREATE TABLE IF NOT EXISTS provider_progress_cursors (
+                run_id TEXT PRIMARY KEY REFERENCES durable_runs(run_id) ON DELETE CASCADE,
+                cursor INTEGER NOT NULL
+            )""")
             db.execute(
                 "CREATE INDEX IF NOT EXISTS recent_runs_by_owner "
                 "ON durable_runs(owner, created_at DESC, run_id DESC)"
@@ -538,6 +556,46 @@ class SQLiteRunStore:
                     payload.pop("result", None)
                 events.append(RunEvent(run_id, event["cursor"], event["kind"], payload))
             return RunReplay(tuple(events), None, cursor)
+
+    def stream_targets(self, scope: str, after_run: str, limit: int) -> tuple[StreamTarget, ...]:
+        """Page over active receipts in the verified provider scope."""
+        with self._transaction() as db:
+            rows = db.execute(
+                """SELECT r.run_id, r.handle, r.backend_scope, COALESCE(p.cursor, -1)
+                   FROM durable_runs r LEFT JOIN provider_progress_cursors p ON p.run_id = r.run_id
+                   WHERE r.terminal_at IS NULL AND r.dispatch = 'accepted' AND r.handle IS NOT NULL
+                     AND r.backend_scope = ? AND r.run_id > ?
+                   ORDER BY r.run_id LIMIT ?""", (scope, after_run, limit),
+            )
+            return tuple(StreamTarget(*row) for row in rows)
+
+    def record_stream_batch(self, target: StreamTarget, batch: StreamBatch) -> None:
+        """Commit the upstream cursor and sanitized AVI events together."""
+        if batch.cursor <= target.after:
+            return
+        with self._transaction(write=True) as db:
+            record = db.execute("SELECT * FROM durable_runs WHERE run_id = ?", (target.run_id,)).fetchone()
+            if record is None:
+                return
+            row = dict(record)
+            if (row["terminal_at"] is not None or row["handle"] != target.handle
+                    or row["backend_scope"] != target.scope):
+                return
+            previous = db.execute(
+                "SELECT cursor FROM provider_progress_cursors WHERE run_id = ?", (target.run_id,),
+            ).fetchone()
+            if (previous[0] if previous else -1) != target.after:
+                return
+            events = []
+            for label in batch.labels:
+                if label != row["progress"]:
+                    events.append(("progress", {"text": label}))
+                    row["progress"] = label
+            if events:
+                self._record(db, row, events, self._clock())
+            db.execute("""INSERT INTO provider_progress_cursors VALUES (?, ?)
+                       ON CONFLICT(run_id) DO UPDATE SET cursor=excluded.cursor""",
+                       (target.run_id, batch.cursor))
 
     def pending(self) -> tuple[DispatchIntent, ...]:
         with self._transaction() as db:

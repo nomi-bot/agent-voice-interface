@@ -1,5 +1,6 @@
 """Loopback Hermes Run API transport for the revision documented in the handoff."""
 
+import asyncio
 import json
 import re
 from ipaddress import ip_address
@@ -15,6 +16,8 @@ from avi.agents.hermes import (
     HermesRun,
     HermesTask,
 )
+from avi.agents.hermes_stream import MAX_EVENTS, ProgressReader, frames
+from avi.core.durable_store import StreamBatch
 from avi.core.lifecycle import AgentRunState
 
 
@@ -36,7 +39,7 @@ _ADMISSION_STATES = {"started", "unknown", *_RUN_STATES}
 class HermesHttpTransport:
     """Run API for a dedicated Hermes profile configured for read-only work."""
 
-    capabilities = HermesCapabilities(status=True, cancellation=True)
+    capabilities = HermesCapabilities(status=True, cancellation=True, incremental_progress=True)
 
     def __init__(
         self,
@@ -86,6 +89,28 @@ class HermesHttpTransport:
         if payload.get("object") != "hermes.run":
             raise HermesError(HermesErrorCode.INVALID_RESPONSE)
         return _run_observation(payload, handle)
+
+    async def read_progress(self, handle: str, after: int) -> StreamBatch:
+        """Read a short incremental window. Status polling always owns the final outcome."""
+        path = _run_path(handle) + "/events"
+        reader = ProgressReader(handle, after)
+        headers = {"Accept": "text/event-stream"}
+        if after >= 0:
+            headers["Last-Event-ID"] = str(after)
+        try:
+            async with asyncio.timeout(1), self._client.stream("GET", path, headers=headers) as response:
+                if (response.status_code != 200
+                        or response.headers.get("content-type", "").split(";")[0].strip().lower() != "text/event-stream"
+                        or response.headers.get("content-encoding", "identity") != "identity"):
+                    return reader.batch()
+                count = 0
+                async for identifier, data in frames(response.aiter_bytes()):
+                    count += 1
+                    if not reader.consume(identifier, data) or count >= MAX_EVENTS:
+                        break
+        except (httpx.HTTPError, TimeoutError):
+            pass
+        return reader.batch()
 
     async def lookup(self, correlation_id: str, context: HermesExecutionContext) -> HermesRun | None:
         raise HermesError(HermesErrorCode.UNSUPPORTED)
