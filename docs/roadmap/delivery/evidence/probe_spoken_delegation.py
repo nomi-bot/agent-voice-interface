@@ -45,7 +45,7 @@ def live_runtime():
         return health.get("voice") == "live" and health.get("agent") == "durable"
 
 
-def evidence(state, session_id, digest):
+def evidence(state, session_id, digest, query=None, expected=None):
     # Read the launcher's private databases as the operator. Bind the run to
     # this provider call and the approved task; concurrent owners/runs do not
     # qualify. Keep raw results, fingerprints and identifiers out of the report.
@@ -53,15 +53,24 @@ def evidence(state, session_id, digest):
         db.execute("ATTACH DATABASE ? AS runs", ((state / "runs.sqlite3").as_uri() + "?mode=ro",))
         rows = db.execute("""
             SELECT r.run_id, r.state, r.dispatch, r.handle IS NOT NULL, length(r.result) > 0,
-                   r.payload_digest = ?, v.delivery, r.request_id
+                   r.payload_digest = ?, v.delivery, r.request_id, r.result = ?,
+                   r.failure_code, r.run_id = v.run_id
             FROM voice_tool_deliveries v JOIN runs.durable_runs r
-              ON r.request_id = v.request_id AND r.run_id = v.run_id
+              ON r.request_id = v.request_id
             WHERE v.session_id = ?
-        """, (digest, session_id)).fetchall()
+        """, (digest, expected, session_id)).fetchall()
         matched = [r for r in rows if r[5]]
+        # Journal fingerprints describe tool input only. Combine the exact call
+        # and its acknowledgement with the isolated launcher policy and Hermes
+        # execution counter when evaluating intentional denial.
+        fingerprint = sha256(json.dumps(["avi_delegate_read_only", query, ""], separators=(",", ":")).encode("ascii")).hexdigest()
+        unbound_ack = db.execute("""
+            SELECT count(*) FROM voice_tool_deliveries WHERE session_id = ?
+            AND fingerprint = ? AND run_id IS NULL AND delivery = 'acknowledged'
+        """, (session_id, fingerprint)).fetchone()[0]
         result_reply = False
         if len(rows) == len(matched) == 1:
-            run_id, _, _, _, _, _, _, request_id = matched[0]
+            run_id, request_id = matched[0][0], matched[0][7]
             # Of the two AVIP tools that bind a run ID, the submitting call
             # owns its request ID. A subsequent result read has a different ID.
             result_reply = bool(db.execute("""
@@ -70,9 +79,12 @@ def evidence(state, session_id, digest):
             """, (session_id, run_id, request_id)).fetchone())
     return {
         "session_submissions": len(rows),
+        "unbound_exact_tool_acknowledgements": unbound_ack,
+        "expected_retained_result": any(r[8] and r[10] for r in matched),
+        "confirmed_upstream_failure": any(r[1] == "failed" and r[3] and r[9] == "provider_failed" for r in matched),
         "exact_query_submissions": len(matched),
         "backend_completed_with_result": any(
-            r[1] == "completed" and r[2] == "accepted" and r[3] and r[4] for r in matched
+            r[1] == "completed" and r[2] == "accepted" and r[3] and r[4] and r[10] for r in matched
         ),
         "delegation_reply_acknowledged": any(r[6] == "acknowledged" for r in matched),
         "result_tool_reply_acknowledged": result_reply,
@@ -89,7 +101,7 @@ async def send_turn(client, pcm):
         await asyncio.sleep(0.020)
 
 
-async def exercise(state, token, query, command, followup, report, review):
+async def exercise(state, token, query, command, followup, report, review, *, scenario="positive", expected=None):
     digest = sha256(canonical_task("read_only", {"query": query}).encode("ascii")).hexdigest()
     loop = asyncio.get_running_loop()
     latest_audio = 0.
@@ -135,10 +147,16 @@ async def exercise(state, token, query, command, followup, report, review):
                     reader.result()
                 if followup_task is not None and followup_task.done():
                     followup_task.result()
-                report.update(await asyncio.to_thread(evidence, state, ready["session_id"], digest))
+                report.update(await asyncio.to_thread(evidence, state, ready["session_id"], digest, query, expected))
                 if report["session_submissions"] > 1:
                     return
-                if report["backend_completed_with_result"] and report["delegation_reply_acknowledged"]:
+                if scenario == "denial" and report["unbound_exact_tool_acknowledgements"] and not report["session_submissions"]:
+                    report["status"] = "denial_observed"
+                    return
+                if scenario == "upstream_failure" and report["confirmed_upstream_failure"]:
+                    report["status"] = "upstream_failure_observed"
+                    return
+                if scenario == "positive" and report["backend_completed_with_result"] and report["delegation_reply_acknowledged"]:
                     if followup_task is None:
                         if loop.time() - latest_audio < 1.0:
                             await asyncio.sleep(.25)
