@@ -26,8 +26,34 @@ The HTTP adapter accepts the `read_only` task kind and one nonblank `query` stri
 | --- | --- |
 | Status and result | Enabled. A fresh adapter can read a retained result by handle. |
 | Cancellation | Enabled. A stop acknowledgement leaves the prior active state current. A terminal status confirms cancellation. |
-| Progress | Disabled. |
+| Incremental progress | Enabled on the local gateway through the authenticated Runs SSE endpoint. Status requests remain independent. |
 | Read-only correlation lookup | Disabled. Missing or unknown evidence remains unresolved. |
+
+### Incremental progress
+
+The local gateway samples the Hermes Runs event stream for active, accepted handles
+in the configured backend scope. It copies fixed descriptions of verified provider
+events into the existing AVI `progress` history. An upstream `message.delta`, for
+example, produces “Response being generated”. Consecutive updates for the same
+stage share one progress entry. Model text, reasoning, tools, arguments, previews,
+approval details, handles and upstream IDs stay out of the progress payload. A
+terminal SSE frame supplies no result. The independent status poll confirms the
+terminal state and retrieves the authorized result.
+
+A database transaction commits the upstream sequence and the AVI replay events
+together. After restart, including in retrieval-only mode, each active handle
+resumes with its own `Last-Event-ID`. An explicit upstream truncation marker
+records “Earlier provider progress unavailable” and advances to the retained
+window. An unexpected sequence gap, mismatched run ID, malformed frame or missing
+stream ends the sample. The next read resumes from the last verified sequence.
+Polling continues when upstream replay is unavailable. Brief runs that finish
+between samples may have only lifecycle events.
+
+The collector rotates across up to four simultaneous one-second subscriptions.
+Each window reads at most 64 events and 256 KiB, with a 32 KiB frame limit.
+The client uses the usual owner-authorized `agent.run.progress` or `agent.run.attach`
+operation and the independent AVI cursor. Run the deterministic transport,
+restart and fallback tests with `PYTHONPATH=src:tests python -m unittest test_hermes_stream`.
 
 ## Verification
 
