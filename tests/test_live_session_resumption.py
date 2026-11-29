@@ -268,3 +268,65 @@ class ResumeTests(unittest.IsolatedAsyncioTestCase):
                 release.set()
                 with self.assertRaises(ProviderSessionError):
                     await cancel
+
+    async def test_failed_old_teardown_never_dials_a_replacement(self):
+        provider, old = await self.provider()
+        await old.push(update("previous"))
+        await until(lambda: provider.resumption_updates == 1)
+        old.fail_audio = ConnectionResetError()
+        # First close fails without waking receive; terminal cleanup retries.
+        close = AsyncMock(side_effect=[OSError("failed old close"), None])
+        with patch.object(old, "close", close), patch.object(provider, "_open_socket", AsyncMock()) as reconnect:
+            await provider.send_audio(_pcm(1, 320))
+            await until(lambda: provider._state == "closed")
+            reconnect.assert_not_awaited()
+            self.assertEqual(provider.resumed_connections, 0)
+            self.assertEqual(close.await_count, 2)
+            self.assertIsNone(provider._session)
+
+    async def test_old_receive_that_ignores_successful_close_cannot_starve_new_reader(self):
+        provider, old = await self.provider()
+        await old.push(update("previous"))
+        await until(lambda: provider.resumption_updates == 1)
+        old.fail_audio = ConnectionResetError()
+        new = FakeSession()
+        with patch.object(old, "close", AsyncMock()), patch.object(provider, "_open_socket", AsyncMock(return_value=new)):
+            await provider.send_audio(_pcm(1, 320))
+            await until(lambda: provider.resumed_connections == 1)
+            await new.push(_audio_message(_pcm(2, 480), turn_complete=True))
+            events = provider.events()
+            self.assertEqual((await asyncio.wait_for(anext(events), 1)).kind, "interrupted")
+            self.assertEqual((await asyncio.wait_for(anext(events), 1)).kind, "audio")
+            self.assertEqual((await asyncio.wait_for(anext(events), 1)).kind, "turn_complete")
+
+    async def test_abandoned_control_writes_remain_ineligible_after_an_unrelated_completed_turn(self):
+        for operation in ("tool", "cancel"):
+            with self.subTest(operation=operation):
+                provider, old = await self.provider()
+                await old.push(update("previous"))
+                events = provider.events()
+                entered = asyncio.Event()
+                async def hanging_write(**kwargs):
+                    entered.set()
+                    await asyncio.Future()
+                if operation == "tool":
+                    await old.push(_Message(tool_call=NS(function_calls=[NS(id="call", name="avi_ack", args={})])))
+                    self.assertEqual((await anext(events)).kind, "tool_call")
+                    call = provider.tool_result("call", {"ok": True})
+                    method = "send_tool_response"
+                else:
+                    await old.push(_audio_message(_pcm(1, 480)))
+                    self.assertEqual((await anext(events)).kind, "audio")
+                    call = provider.cancel_response()
+                    method = "send_client_content"
+                with patch.object(old, method, hanging_write):
+                    task = asyncio.create_task(call)
+                    await asyncio.wait_for(entered.wait(), 1)
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                await old.push(_audio_message(_pcm(2, 480), turn_complete=True))
+                with patch.object(provider, "_open_socket", AsyncMock()) as reconnect:
+                    await old.push(update("later", away=True))
+                    await until(lambda: provider._state == "closed")
+                    reconnect.assert_not_awaited()
