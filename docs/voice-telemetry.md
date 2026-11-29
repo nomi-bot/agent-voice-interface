@@ -122,10 +122,10 @@ reports `costScope: "latest-provider-usage-snapshot"` and copies the most recent
 `cost.outputTokens`. A new metadata object replaces both counts. A missing,
 negative or non-integer count, or one outside the JSON safe integer range, is
 reported as null. Messages without metadata preserve the previous snapshot.
-Each report describes one provider connection. The gateway does not sum these
+Each report describes the latest observed usage in one AVI voice session. The gateway does not sum these
 snapshots across responses or infer billable amounts, currency or audio duration.
 When usage is unavailable the cost fields remain null and the scope field is
-omitted. The gateway retains no raw metadata, PCM or resumption handle.
+omitted. Telemetry excludes raw metadata, PCM and resumption handles. When provider renewal is enabled, the Gemini adapter holds the current checkpoint in memory for that voice session.
 
 ## Gemini
 

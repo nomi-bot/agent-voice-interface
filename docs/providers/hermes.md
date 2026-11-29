@@ -50,7 +50,8 @@ Polling continues when upstream replay is unavailable. Brief runs that finish
 between samples may have only lifecycle events.
 
 The collector rotates across up to four simultaneous one-second subscriptions.
-Each window reads at most 64 events and 256 KiB, with a 32 KiB frame limit.
+After the first visible stage, it drains adjacent frames for up to 25 ms before
+committing. Each window reads at most 64 events and 256 KiB, with a 32 KiB frame limit.
 The client uses the usual owner-authorized `agent.run.progress` or `agent.run.attach`
 operation and the independent AVI cursor. Run the deterministic transport,
 restart and fallback tests with `PYTHONPATH=src:tests python -m unittest test_hermes_stream`.

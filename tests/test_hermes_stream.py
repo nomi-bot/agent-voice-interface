@@ -68,7 +68,8 @@ class ProgressTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=body)
 
         transport = self.transport(events)
-        batch = await transport.read_progress(HANDLE, 0)
+        # A continuously open remote stream must publish a visible update promptly.
+        batch = await asyncio.wait_for(transport.read_progress(HANDLE, 0), timeout=0.75)
         self.assertEqual(batch.cursor, 6)
         self.assertEqual(batch.labels, ("Response being generated", "Tool started", "Tool finished"))
         self.assertTrue(body.closed)

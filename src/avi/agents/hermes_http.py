@@ -98,7 +98,7 @@ class HermesHttpTransport:
         if after >= 0:
             headers["Last-Event-ID"] = str(after)
         try:
-            async with asyncio.timeout(1), self._client.stream("GET", path, headers=headers) as response:
+            async with asyncio.timeout(1) as window, self._client.stream("GET", path, headers=headers) as response:
                 if (response.status_code != 200
                         or response.headers.get("content-type", "").split(";")[0].strip().lower() != "text/event-stream"
                         or response.headers.get("content-encoding", "identity") != "identity"):
@@ -106,8 +106,13 @@ class HermesHttpTransport:
                 count = 0
                 async for identifier, data in frames(response.aiter_bytes()):
                     count += 1
+                    saw_progress = bool(reader.labels)
                     if not reader.consume(identifier, data) or count >= MAX_EVENTS:
                         break
+                    if reader.labels and not saw_progress:
+                        # Commit a visible stage promptly even when Hermes keeps the stream open.
+                        # Drain adjacent events briefly, without extending the original window.
+                        window.reschedule(min(window.when(), asyncio.get_running_loop().time() + 0.025))
         except (httpx.HTTPError, TimeoutError):
             pass
         return reader.batch()

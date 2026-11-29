@@ -63,16 +63,57 @@ existing event kinds. Payloads are dicts except `audio`, which is bytes.
 | `function_calls` | One `tool_call` per call: `id`, `name`, `args`. |
 | `tool_call_cancellation` | `error` / `tool_call_cancelled` and the ids. Those calls are forgotten. This is not agent-run cancellation. |
 | `turn_complete` | `turn_complete`. The payload includes `reason`, `generation_complete`, `interaction_status`, and `transcript_present`. The transcript text is not copied out of the SDK message. |
-| `GoAway` | `error` / `go_away`, then the session is closed. |
-| Session resumption update | Counted only as `resumption_updates` when `resumable` is true. `new_handle` is never read and never stored. |
+| `GoAway` | An eligible opted-in provider flushes playback and attempts to resume on the existing AVIP session. Otherwise it emits `go_away` and closes. |
+| Session resumption update | Counts resumable updates. An opted-in instance keeps only its latest eligible checkpoint in memory. |
 | Connect or stream failure | `error` / `provider_error` with a redacted `detail`, or `ProviderSessionError` from `start`. |
 
 `generation_complete` and `interaction_status` are not separate event kinds.
 They ride on the next `turn_complete`.
 
-Session resumption is not enabled on the provider config. The spike still
-enables it for its own measurement. This adapter closes on `GoAway` instead of
-resuming. Automatic renewal is deferred.
+### Resuming the upstream provider
+
+Set `AVIP_GEMINI_RESUMPTION=1` before starting the gateway to opt in. The pinned
+SDK sends an empty `SessionResumptionConfig` on initial connect, then its
+`handle` field on reconnect. A server update with `resumable=true` and
+`new_handle` replaces the previous checkpoint. A negative or empty update
+invalidates it. [Google Live session management](https://ai.google.dev/gemini-api/docs/live-session)
+
+The provider renews on GoAway or an eligible transport disconnect (connection
+reset, broken pipe, socket timeout, WebSocket 1001/1006/1012/1013). Reconnect
+uses the same SDK client, credentials, model, tool configuration, AVIP session
+ID and durable tool journal. Each instance allows two replacement attempts
+total and spends at most five seconds on one recovery. A rejected, missing or
+expired checkpoint ends the voice connection. Existing durable runs remain
+accessible to an authorized owner.
+
+Audio queued during the gap is discarded. Playback receives an interruption
+boundary. The adapter never replays audio, text turns, or tool responses.
+A tool call fences checkpoint reuse until its reply has settled, its turn
+has completed and a fresh resumable checkpoint arrives. A pending or
+uncertain tool reply closes the voice session on loss. The upstream checkpoint
+represents server-confirmed context. Speech sent after that checkpoint may be
+lost. Handles stay in memory for their provider instance and are discarded
+on close. Recovery does not grant a new browser or robot socket access to
+this provider.
+
+To qualify the selected model without hardware, run the following from a
+checkout with the Live extra installed. Default execution skips without a
+network call. The explicit live mode opens one isolated provider instance
+using the operator's Gemini key/model and may incur API charges.
+
+```sh
+python docs/roadmap/delivery/evidence/probe_live_resumption.py --live
+```
+
+The probe asks a synthetic memory question, waits for reply audio and a
+checkpoint at or after the completed turn, and aborts only its own upstream
+TCP transport. It requests recall on the resumed session without sending the
+challenge again. Its JSON records before/after PCM and whether the model's
+output transcription recalled the random words. It retains neither transcript
+nor PCM. This exercises intentional upstream loss. Natural GoAway timing,
+audible quality and physical device behavior require separate observation.
+The default offline suite uses the actual adapter event loop and scripted
+provider endpoints to cover GoAway, disconnect, recovery bounds and fallback.
 
 ## PCM
 
@@ -160,7 +201,7 @@ for `NON_BLOCKING`.
 - `send_audio` before `start`, a second `start`, and a second `events` consumer raise.
 - Unknown tool id, a non-dict result, and an oversized result are rejected and not sent.
 - Server `interrupted` does not emit the audio that arrived on that message.
-- A resumption handle on a `GoAway` message is not retained in the provider or the event.
+- Media-only default mode discards resumption handles. Opt-in recovery consumes a handle privately and emits a playback boundary.
 - Error text is passed through `redact` before shutdown clears the in-memory key. The warning log and `ProviderSessionError` use that text. The raised error is not chained to the original exception, so `__cause__` and `__context__` do not keep the key.
 
 ## Browser assets
@@ -227,7 +268,7 @@ Nomi can run this after the mount is merged. Headphones on. The page plays
 20 ms frames, and paced so the speaker horizon stays under 160 ms. Stop
 playback is still local: it does not send `cancel_response`. A provider
 interrupt sends `response.interrupted` and the page flushes only that
-generation. A GoAway closes the socket instead of renewing the Live session.
+generation. Default mode closes on GoAway. Opt-in recovery can renew the upstream socket.
 
 ```sh
 python -m pip install -e '.[dev,gemini-live]'
@@ -284,8 +325,7 @@ python -m unittest tests.test_gemini_live_provider.ProviderContractTests.test_li
 
 ## Deferred
 
-- Automatic session renewal across `GoAway`. The socket closes. The next
-  connection is a new Live session.
+- Separate verification of a natural GoAway with the configured model and credentials.
 - Choosing between the SDK scheduling token `INTERRUPT` and the model-page
   token `INTERRUPTED`. Neither is sent.
 - A credentialed measurement of `BLOCKING` versus `NON_BLOCKING`, and of
