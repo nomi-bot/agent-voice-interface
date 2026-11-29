@@ -152,3 +152,44 @@ them within retention. Missing remote evidence leaves reconciliation pending.
 See [ADR-009](../adr/009-agent-run-lifecycle.md), the [AVIP negotiated controls](../protocols/avip-v1.md)
 and the [durable extension](../protocols/avip-durable-runs-v1.md) for the wire
 operations and permission model.
+
+## Voice context on a fresh socket
+
+A reconnect allocates a new AVIP session and a new provider instance. The
+client can authenticate again, discover earlier durable runs and read their
+results with current permissions. Device labels, previous session IDs and
+provider handles cannot restore model conversation history on this route.
+
+### Gate for a future same-process context handover
+
+A provider resume token selects a remote conversation snapshot. It does not
+establish which AVI principal may hear it or identify AVI tool calls. The
+current driver opens its provider before returning `session.ready`. Durable
+authentication happens afterwards. Reusing an old context at this point would
+permit provider output before the new grant is checked. The tool journal also
+keys deliveries by AVIP session ID and provider call ID. A replayed callback
+on a replacement socket would get a new admission request ID.
+
+Implement handover only with these changes together:
+
+1. Move ownership of the provider, tool journal identity and turn correlations
+   to a logical conversation that survives an AVIP socket. Bind one output
+   transport at a time. Finish or fence writes from the former transport
+   before the replacement can receive a frame.
+2. Negotiate handover separately and authenticate the new connection **before**
+   selecting the conversation or sending its media. Require the same owner and
+   authority for any protected content already present in the conversation.
+   Fence output if that authority expires or is revoked. Test two claimants
+   and a same-owner replacement grant with narrower permissions.
+3. Consume one bounded, expiring, process-local reference atomically. Keep the
+   provider handle server-side. The provider must identify an eligible current
+   checkpoint for the same provider configuration and establish the disposition
+   of queued audio and in-flight tool calls. Never retry uncertain submissions
+   or replay audio on the assumption the provider missed it.
+4. Test an expired or invalid checkpoint, a lost response during admission,
+   simultaneous claims, and process restart. On loss of continuity report a
+   new voice context and preserve independently authorized access to runs.
+
+The current boundary is exercised by `test_voice_gateway_delegation.py`.
+The SDK resumption configuration and provider checkpoint semantics are
+described in [ADR-011](../adr/011-gemini-live-compatibility.md).

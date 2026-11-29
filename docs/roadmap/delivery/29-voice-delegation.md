@@ -35,7 +35,22 @@ The ASGI integration test uses a scripted provider and a deterministic backend. 
 
 ### Operator-run prerecorded speech qualification
 
-Use two operator-supplied synthetic **mono, 16 kHz, signed 16-bit PCM WAV** files (up to 30 seconds each). In the first, ask Gemini to delegate the exact approved read-only query to the agent, verbatim. In the second, ask it to look up the retained result of the task it just submitted using its run ID and speak the result. Use a synthetic task with a recognizable answer for later listening. Keep the exact query text in a local UTF-8 file with at most a trailing newline. Speech recognition or model paraphrasing can change the submitted text and trigger the launcher's exact-match denial. Inspect the fixture or wording before any new attempt.
+Prepare the shared fixtures directly in a macOS terminal (including Antigravity's integrated terminal) or a Linux CI checkout. This step uses local speech synthesis only and requires no API key or audio device.
+
+```sh
+FIXTURE_DIR="$(mktemp -d)"
+python scripts/generate_spoken_fixtures.py --output-dir "$FIXTURE_DIR"
+python scripts/generate_spoken_fixtures.py --output-dir "$FIXTURE_DIR" --verify
+APPROVED_QUERY_FILE="$FIXTURE_DIR/query.txt"
+SYNTHETIC_COMMAND_WAV="$FIXTURE_DIR/command.wav"
+SYNTHETIC_FOLLOWUP_WAV="$FIXTURE_DIR/followup.wav"
+```
+
+macOS uses an installed English voice with `say` and converts the result with `afconvert`. Linux uses FFmpeg plus local eSpeak or FFmpeg's built-in Flite filter. The positive query is **What is six times seven?** and the expected spoken answer is **forty-two**. `manifest.json` records the prompt text, expected answer, engine, audio lengths and SHA-256 hashes. Voice implementations differ across OS versions, so compare hashes within the recorded bundle. Verification checks contents, PCM format, bounded duration and recorded hashes offline.
+
+The bundle also provides `denied-command.wav` with `denied-query.txt` for a query excluded from the gateway allowlist, and `failure-command.wav` with `failure-query.txt` for a controlled backend failure. The latter requires explicitly injecting failure for its exact query into the test backend.
+
+Alternatively, use two operator-supplied synthetic **mono, 16 kHz, signed 16-bit PCM WAV** files (up to 30 seconds each). In the first, ask Gemini to delegate the exact approved read-only query to the agent, verbatim. In the second, ask it to look up the retained result of the task it just submitted using its run ID and speak the result. Use a synthetic task with a recognizable answer for later listening. Keep the exact query text in a local UTF-8 file with at most a trailing newline. Speech recognition or model paraphrasing can change the submitted text and trigger the launcher's exact-match denial. Inspect the fixture or wording before any new attempt.
 
 Install the Live and Hermes extras and run the project's pinned Hermes API server with its isolated, tool-disabled profile. Use a fresh private state directory for this test. In the gateway environment configure `HERMES_API_KEY`, `GEMINI_API_KEY` and the operator-selected `GEMINI_LIVE_MODEL`. Start the local gateway with a backend scope that identifies this origin, profile and credential epoch.
 
