@@ -100,6 +100,57 @@ class GatewayDelegationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(provider.tool_results), 3)
         self.assertEqual(self.backend.submissions, [])
 
+    async def test_fresh_socket_never_reuses_provider_context_or_handle_from_the_client(self):
+        # Both sockets use the same device label and request ID. An open source
+        # socket is a particularly important case: it already knows a private
+        # tool result and may still be producing audio for its authorized owner.
+        async with self.session() as (incoming, outgoing, original):
+            await self.authenticate(incoming, outgoing, self.alice)
+            submitted = await original.invoke("submit", DELEGATE_TOOL, {"query": "fixture"})
+            run_id = submitted["output"]["run_id"]
+            disclosed = await original.invoke("read", RESULT_TOOL, {"run_id": run_id})
+            self.assertEqual(disclosed["output"]["result"], "fixture result")
+            new_provider = DelegatingProvider()
+            with patch("avi.providers.gemini_live.GeminiLiveProvider", return_value=new_provider) as constructor:
+                async with connection() as (new_input, new_output):
+                    self.assertEqual((await new_output.get())["type"], "websocket.accept")
+                    start = _start()
+                    start["capabilities"]["voice_context_handover"] = True
+                    await send(new_input, start)
+                    ready = await reply(new_output)
+                    self.assertNotIn("voice_context_handover", ready["capabilities"])
+                    constructor.assert_called_once_with()
+                    await send(new_input, {"protocol": "avip/1", "type": "session.resume",
+                                           "handle": "opaque-fixture-handle"})
+                    error = await reply(new_output)
+                    self.assertEqual(error, {"protocol": "avip/1", "type": "error",
+                                             "code": "unsupported_message_type", "field": "type"})
+                    fresh_reply = await new_provider.invoke("read", RESULT_TOOL, {"run_id": run_id})
+                    self.assertEqual(fresh_reply, {"error": {"code": "access_denied"}})
+                    self.assertEqual(new_provider.tool_results, [("read", fresh_reply)])
+                    self.assertFalse(original.closed)
+            self.assertTrue(new_provider.closed)
+        reduced = self.credentials.issue("alice", [RunPermission.STATUS])
+        async with self.session() as (incoming, outgoing, replacement):
+            await self.authenticate(incoming, outgoing, reduced)
+            result = await replacement.invoke("read", RESULT_TOOL, {"run_id": run_id})
+            self.assertEqual(result, {"error": {"code": "access_denied"}})
+        self.assertEqual(self.backend.submissions, [("alice", run_id)])
+
+    async def test_socket_handshake_rejects_a_reused_session_id_or_raw_provider_handle(self):
+        for supplied in ({"session_id": "old-socket"}, {"handle": "opaque-fixture-handle"}):
+            with self.subTest(field=next(iter(supplied))):
+                provider = DelegatingProvider()
+                with patch("avi.providers.gemini_live.GeminiLiveProvider", return_value=provider):
+                    async with connection() as (incoming, outgoing):
+                        self.assertEqual((await outgoing.get())["type"], "websocket.accept")
+                        await send(incoming, {**_start(), **supplied})
+                        error = await reply(outgoing)
+                        self.assertEqual(error["code"], "invalid_message")
+                        self.assertNotIn(next(iter(supplied.values())), repr(error))
+                        self.assertEqual((await outgoing.get())["code"], 1002)
+                        self.assertFalse(provider.started)
+
     async def test_revoked_grant_at_reply_handoff_redacts_a_previously_fetched_result(self):
         async with self.session() as (incoming, outgoing, provider):
             await self.authenticate(incoming, outgoing, self.alice)

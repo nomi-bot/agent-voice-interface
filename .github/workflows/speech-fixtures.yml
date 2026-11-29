@@ -1,0 +1,32 @@
+name: Synthetic speech fixtures
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'scripts/generate_spoken_fixtures.py'
+      - '.github/workflows/speech-fixtures.yml'
+permissions:
+  contents: read
+jobs:
+  render:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install offline speech renderer on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg
+      - name: Render and verify speech without audio devices
+        run: |
+          python scripts/generate_spoken_fixtures.py --output-dir "$RUNNER_TEMP/avi-speech"
+          python scripts/generate_spoken_fixtures.py --output-dir "$RUNNER_TEMP/avi-speech" --verify

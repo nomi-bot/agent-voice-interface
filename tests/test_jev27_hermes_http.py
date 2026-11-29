@@ -54,7 +54,8 @@ class HermesHttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests[0].headers["Idempotency-Key"], CORRELATION)
         self.assertEqual(requests[0].headers["Authorization"], "Bearer " + TEST_KEY)
         self.assertEqual(requests[0].content, b'{"input":"Return the harmless loopback greeting."}')
-        self.assertFalse(adapter.capabilities.progress)
+        self.assertFalse(adapter.capabilities.progress)  # Status responses have no progress text.
+        self.assertTrue(adapter.capabilities.incremental_progress)
         self.assertFalse(adapter.capabilities.correlation_lookup)
 
     async def test_invalid_task_never_sends_an_upstream_body(self):

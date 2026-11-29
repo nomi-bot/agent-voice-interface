@@ -1,7 +1,7 @@
 """Single-owner, single-process loopback gateway with durable Hermes runs."""
 import argparse
 import asyncio
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager
 import logging
 import os
 from pathlib import Path
@@ -58,8 +58,31 @@ async def _maintain(runtime: DurableRuntime):
             logging.getLogger(__name__).error("Durable maintenance failed; admissions closed")
 
 
+async def _collect_progress(store, scope, read_progress):
+    """Rotate through active receipts independently of poll, expiry and audio workers."""
+    after_run = ""
+    slots = 4
+
+    async def collect(target):
+        batch = await read_progress(target.handle, target.after)
+        await asyncio.to_thread(store.record_stream_batch, target, batch)
+
+    while True:
+        try:
+            targets = await asyncio.to_thread(store.stream_targets, scope, after_run, slots)
+            async with asyncio.TaskGroup() as group:
+                for target in targets:
+                    group.create_task(collect(target))
+            after_run = targets[-1].run_id if len(targets) == slots else ""
+        except Exception:
+            logging.getLogger(__name__).warning("Progress collection unavailable; status polling remains active")
+            await asyncio.sleep(2)
+        await asyncio.sleep(0.25 if after_run else 0.5)
+
+
 @asynccontextmanager
-async def open_runtime(directory, *, backend, owner, scope, queries, read_only, grant_seconds):
+async def open_runtime(directory, *, backend, owner, scope, queries, read_only, grant_seconds,
+                       read_progress=None):
     try:
         with _exclusive_state(directory):
             grant_file = directory / "client.grant"
@@ -85,15 +108,17 @@ async def open_runtime(directory, *, backend, owner, scope, queries, read_only, 
                 permissions.difference_update({RunPermission.SUBMIT, RunPermission.CANCEL})
             token = grants.issue(owner, permissions, lifetime=grant_seconds)
             _write_grant(grant_file, token)
-            worker = asyncio.create_task(_maintain(runtime))
+            workers = [asyncio.create_task(_maintain(runtime))]
+            if read_progress is not None:
+                workers.append(asyncio.create_task(_collect_progress(store, scope, read_progress)))
             try:
                 yield runtime
             finally:
                 grants.revoke(token)
                 grant_file.unlink(missing_ok=True)
-                worker.cancel()
-                with suppress(asyncio.CancelledError):
-                    await worker
+                for worker in workers:
+                    worker.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
                 await cutover.rollback()
                 await runs.settle_submissions()
     finally:
@@ -127,6 +152,7 @@ def main():
         async with default_lifespan(application), open_runtime(
             args.state_dir, backend=backend, owner=args.owner, scope=args.backend_scope,
             queries=args.allow_query, read_only=args.read_only, grant_seconds=args.grant_seconds,
+            read_progress=transport.read_progress,
         ) as runtime:
             application.state.durable_runtime = runtime
             try:

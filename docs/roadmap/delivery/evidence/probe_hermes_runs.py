@@ -25,6 +25,9 @@ SUCCESS = "Return the fixed marker AVI_JEV26_OK."
 APPROVAL = "Exercise the approval denial fixture."
 CANCEL = "Exercise the stop fixture."
 CRASH = "Exercise the lost receipt fixture."
+PROGRESS = "Exercise the streamed progress fixture."
+PROGRESS_PREFIX = "Working through the synthetic fixture. " * 8
+PROGRESS_RESULT = PROGRESS_PREFIX + "AVI_JEV26_OK"
 RUNS = "/v1/runs"
 HTTP_TIMEOUT = 10
 SETTLE_TIMEOUT = 30
@@ -41,16 +44,22 @@ class ModelHandler(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         messages = request["messages"]
         user_text = next((m.get("content") for m in reversed(messages) if m["role"] == "user"), "")
-        if user_text not in {SUCCESS, APPROVAL, CANCEL, CRASH}:
+        if self.server.answers is None and user_text not in {SUCCESS, APPROVAL, CANCEL, CRASH, PROGRESS}:
             self.send_error(400)
             return
         with self.server.lock:
             self.server.calls[user_text] += 1
             self.server.tool_counts[user_text] = len(request.get("tools") or [])
+        if self.server.answers is not None and self.server.answers.get(user_text) is None:
+            self.send_error(400, "Controlled upstream failure")
+            return
+        if user_text == PROGRESS:
+            self.stream_partial_then_wait(request)
+            return
         if user_text in self.server.release:
             self.server.entered[user_text].set()
             self.server.release[user_text].wait(SETTLE_TIMEOUT * 2)
-        message = {"role": "assistant", "content": "AVI_JEV26_OK"}
+        message = {"role": "assistant", "content": self.server.answers[user_text] if self.server.answers is not None else "AVI_JEV26_OK"}
         finish = "stop"
         if user_text == APPROVAL:
             if messages[-1]["role"] == "tool":
@@ -88,15 +97,42 @@ class ModelHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def stream_partial_then_wait(self, request):
+        if not request.get("stream"):
+            self.send_error(400, "The streaming fixture requires streamed completions")
+            return
+
+        def frame(delta, finish=None):
+            return b"data: " + json.dumps({
+                "id": "chatcmpl-avi-sse", "object": "chat.completion.chunk", "model": MODEL,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+            }).encode() + b"\n\n"
+
+        first = frame({"role": "assistant", "content": PROGRESS_PREFIX})
+        last = frame({"content": "AVI_JEV26_OK"}) + frame({}, "stop") + b"data: [DONE]\n\n"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(first) + len(last)))
+        self.end_headers()
+        try:
+            self.wfile.write(first)
+            self.wfile.flush()
+            self.server.entered[PROGRESS].set()
+            if self.server.release[PROGRESS].wait(SETTLE_TIMEOUT * 2):
+                self.wfile.write(last)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
 
 @contextmanager
-def model_server():
+def model_server(answers=None):
     with ThreadingHTTPServer(("127.0.0.1", 0), ModelHandler) as server:
+        server.answers = answers
         server.lock = threading.Lock()
         server.calls = Counter()
         server.tool_counts = {}
         server.denial_seen = threading.Event()
-        server.entered = {text: threading.Event() for text in (CANCEL, CRASH)}
+        server.entered = {text: threading.Event() for text in (CANCEL, CRASH, PROGRESS)}
         server.release = {text: threading.Event() for text in server.entered}
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -399,16 +435,41 @@ def probe(checkout, state):
         }
 
 
+def cohort_controls(checkout, state):
+    """Verify the real Runs API interpretation before paying for spoken trials."""
+    allowed, failure = "What is six times seven?", "What is nine minus five?"
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    with model_server({allowed: "42", failure: None}) as model:
+        with gateway(checkout, state, model, port, secrets.token_urlsafe(32)) as (_, client, _):
+            accepted = body(submit(client, allowed, "spoken-allowed"), 202)
+            result = poll(client, accepted["run_id"], "completed")
+            if result.get("output") != "42" or model.calls[allowed] != 1 or model.tool_counts[allowed]:
+                raise RuntimeError("Expected single tool-free execution and exact controlled answer")
+            broken = body(submit(client, failure, "spoken-upstream-failure"), 202)
+            # Error-looking text returned as a normal completed result fails here.
+            poll(client, broken["run_id"], "failed")
+            if model.calls[failure] < 1 or sum(model.calls.values()) != 1 + model.calls[failure]:
+                raise RuntimeError("Unexpected controlled model execution count")
+        return {"hermes_revision": HERMES_COMMIT, "transport": "real loopback Hermes Runs API",
+                "positive_exact_expected_result": True, "positive_model_calls": model.calls[allowed],
+                "injected_http_status": 400, "failure_terminal_state": "failed",
+                "failure_model_calls": model.calls[failure], "gemini_sessions": 0}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkout", type=Path, help="Pinned NousResearch/hermes-agent checkout")
+    parser.add_argument("--cohort-controls", action="store_true", help="Prove the spoken cohort model controls via the Runs API")
     args = parser.parse_args()
     checkout = args.checkout.resolve()
     actual_commit = subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True).strip()
     if actual_commit != HERMES_COMMIT:
         parser.error(f"Hermes checkout must be at {HERMES_COMMIT}")
     with tempfile.TemporaryDirectory(prefix="avi-hermes-probe-") as folder:
-        print(json.dumps(probe(checkout, Path(folder).resolve()), indent=2))
+        runner = cohort_controls if args.cohort_controls else probe
+        print(json.dumps(runner(checkout, Path(folder).resolve()), indent=2))
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ environment. This module does not load a dotenv file.
 ``GEMINI_API_KEY`` and ``GEMINI_LIVE_MODEL`` follow the spike: a missing key
 does not call the network, a key without a model fails closed, and
 ``GOOGLE_API_KEY`` is not a credential. Model ids are not embedded here.
-Resumption handles are not stored. Audio and keys are not written.
+Opt-in resumption checkpoints stay in one provider instance. Audio and keys are not written.
 """
 
 from __future__ import annotations
@@ -52,6 +52,21 @@ _MAX_CONTROL_EVENTS = 32
 _MAX_TOOL_RESULT_BYTES = 16_384
 _MAX_PENDING_TOOL_CALLS = 16
 _TEXT_TURN_MAX = 2_000
+_MAX_RESUME_ATTEMPTS = 2
+_RESUME_TIMEOUT = 5.
+_TRANSIENT_CLOSE_CODES = {1001, 1006, 1012, 1013}
+
+
+def _transient_disconnect(exc: Exception) -> bool:
+    # google-genai 2.34.0 converts receive-side WebSocket close codes to
+    # APIError.code; the write path may expose the WebSocket exception itself.
+    from websockets.exceptions import ConnectionClosed
+    if isinstance(exc, ConnectionClosed):
+        return (exc.rcvd.code if exc.rcvd else 1006) in _TRANSIENT_CLOSE_CODES
+    return isinstance(exc, (ConnectionResetError, BrokenPipeError, TimeoutError)) or (
+        type(exc).__module__ == "google.genai.errors" and getattr(exc, "code", None) in _TRANSIENT_CLOSE_CODES
+    )
+
 
 _END = object()
 
@@ -130,6 +145,11 @@ class _ChunkQueue:
                 continue
             await self._wake.wait()
         return self._items.popleft()
+
+    def discard(self) -> None:
+        self.dropped += len(self._items)
+        self._items.clear()
+        self._idle.set()
 
     def mark_idle_if_empty(self) -> None:
         if not self._items:
@@ -234,11 +254,14 @@ class _EventQueue:
         self._wake.set()
 
 
-def live_connect_config(tool_behavior: str, *, enable_delegation_tools: bool = False):
+def live_connect_config(
+    tool_behavior: str, *, enable_delegation_tools: bool = False,
+    enable_resumption: bool = False, resume_handle: str | None = None,
+):
     """Native-audio Live config. The model id is not included.
 
-    Session resumption is left unset. The adapter closes on GoAway instead of
-    storing a handle. Thinking, affective dialog, and proactivity stay unset.
+    Only opted-in sessions request resumable checkpoints. A reconnect carries
+    the checkpoint issued to that same instance and keeps its configuration.
     """
 
     if tool_behavior not in _TOOL_BEHAVIORS:
@@ -291,6 +314,7 @@ def live_connect_config(tool_behavior: str, *, enable_delegation_tools: bool = F
     return types.LiveConnectConfig(
         response_modalities=[types.Modality.AUDIO],
         output_audio_transcription=types.AudioTranscriptionConfig(),
+        session_resumption=types.SessionResumptionConfig(handle=resume_handle) if enable_resumption else None,
         tools=[types.Tool(function_declarations=declarations)],
     )
 
@@ -346,6 +370,14 @@ class GeminiLiveProvider:
         self._last_usage: TokenUsage | None = None
         self._env = os.environ if env is None else env
         self._connector = connector
+        self._resumption_enabled = self._env.get("AVIP_GEMINI_RESUMPTION") == "1"
+        self._resume_handle: str | None = None
+        self._recovery: asyncio.Task[bool] | None = None
+        self.resume_attempts = 0
+        self.resumed_connections = 0
+        self._checkpoint_fenced = False
+        self._control_writes = 0
+        self._uncertain_control_write = False
         self._uplink = _ChunkQueue(max_uplink_chunks)
         self._events = _EventQueue(max_audio_events, max_control_events)
         self._resampler = StreamingResampler(output_rate_hz, AVIP_SAMPLE_RATE_HZ)
@@ -414,6 +446,10 @@ class GeminiLiveProvider:
             raise ValueError("PCM payload must be non-empty even-length bytes")
         if len(pcm) > _MAX_UPLINK_CHUNK_BYTES:
             raise ValueError("PCM payload exceeds the uplink chunk bound")
+        if self._state == "recovering":
+            self._uplink.dropped += 1
+            self.dropped_uplink_chunks = self._uplink.dropped
+            return
         if self._state != "open":
             raise RuntimeError("provider is not open")
         self._uplink.put(pcm)
@@ -438,16 +474,25 @@ class GeminiLiveProvider:
         if self.tool_behavior == "NON_BLOCKING":
             response["scheduling"] = "WHEN_IDLE"
         failure: str | None = None
+        self._control_writes += 1
         try:
             await self._session.send_tool_response(function_responses=response)  # type: ignore[attr-defined]
+        except asyncio.CancelledError:
+            # An outer timeout may abandon this await after the write was
+            # accepted. Keep the voice running, but no later checkpoint can
+            # establish the disposition of that particular tool response.
+            self._uncertain_control_write = True
+            raise
         except Exception as exc:
             self._pending_tools[call_id] = name
             failure = await self._fail(exc)
+        finally:
+            self._control_writes -= 1
         if failure is not None:
             raise ProviderSessionError(failure)
 
     async def cancel_response_if_current(self, response_id: int) -> None:
-        if response_id == self._response_id:
+        if self._state == "open" and response_id == self._response_id:
             await self.cancel_response()
 
     async def cancel_response(self) -> None:
@@ -468,6 +513,10 @@ class GeminiLiveProvider:
         # require a second turn_complete.
         if self._suppress_audio or not self._emitted_audio:
             return
+        # The server may have consumed a cancellation even if its write
+        # fails. Never resume from a checkpoint preceding that ambiguity.
+        self._resume_handle = None
+        self._checkpoint_fenced = True
         self._hold_generation()
         self._events.push_control(
             VoiceEvent(
@@ -476,10 +525,16 @@ class GeminiLiveProvider:
             )
         )
         failure: str | None = None
+        self._control_writes += 1
         try:
             await self._session.send_client_content(turns=None, turn_complete=True)  # type: ignore[attr-defined]
+        except asyncio.CancelledError:
+            self._uncertain_control_write = True
+            raise
         except Exception as exc:
             failure = await self._fail(exc)
+        finally:
+            self._control_writes -= 1
         if failure is not None:
             raise ProviderSessionError(failure)
 
@@ -523,21 +578,83 @@ class GeminiLiveProvider:
             from google import genai
 
             client = genai.Client(api_key=self._secret, vertexai=False)
-            cm = client.aio.live.connect(
-                model=plan.model,
-                config=live_connect_config(
-                    self.tool_behavior, enable_delegation_tools=self._enable_delegation_tools,
-                ),
-            )
-            session = await cm.__aenter__()
+            self._client = client
+            return await self._open_socket(None)
         except Exception as exc:
             message = self._safe(exc)
+            self._client = None
             self._secret = None
             self.model = None
             raise ProviderSessionError(message) from None
-        self._client = client
+
+    async def _open_socket(self, handle: str | None) -> object:
+        cm = self._client.aio.live.connect(
+            model=self.model,
+            config=live_connect_config(
+                self.tool_behavior, enable_delegation_tools=self._enable_delegation_tools,
+                enable_resumption=self._resumption_enabled, resume_handle=handle,
+            ),
+        )
+        session = await cm.__aenter__()
+        # The pinned SDK may yield AsyncSession for an unexpected first frame.
+        # A replacement needs a positive setup acknowledgement.
+        if handle is not None and session.setup_complete is None:
+            await cm.__aexit__(None, None, None)
+            raise ProviderSessionError("Live resume setup was not acknowledged")
         self._cm = cm
         return session
+
+    async def _resume(self, failed_session: object) -> bool:
+        if self._shutdown_started:
+            return False
+        if self._recovery is not None and not self._recovery.done():
+            return await asyncio.shield(self._recovery)
+        if failed_session is not self._session:
+            return self._state == "open"
+        handle, self._resume_handle = self._resume_handle, None
+        if not handle or self.resume_attempts >= _MAX_RESUME_ATTEMPTS:
+            return False
+        self._state = "recovering"
+        self._uplink.discard()
+        self.dropped_uplink_chunks = self._uplink.dropped
+        self._events.clear_audio()
+        self._release_generation()
+        self._events.push_control(VoiceEvent(kind="interrupted", payload={"source": "provider_reconnect"}))
+        restart_sender = asyncio.current_task() is not self._sender
+        self._recovery = asyncio.create_task(self._replace_socket(handle, restart_sender=restart_sender))
+        return await asyncio.shield(self._recovery)
+
+    async def _replace_socket(self, handle: str, *, restart_sender: bool) -> bool:
+        # One replacement at a time. The original client retains the model,
+        # credentials and tool declarations selected on initial connection.
+        try:
+            async with asyncio.timeout(_RESUME_TIMEOUT):
+                # The task that detected the loss resumes its own loop. Stop
+                # its peer explicitly: closing an SDK socket need not wake a
+                # pending receive/write promptly, even when close succeeds.
+                await self._cancel_task(self._sender if restart_sender else self._reader)
+                if not await self._close_session(keep_client=True):
+                    return False
+                while self.resume_attempts < _MAX_RESUME_ATTEMPTS and not self._shutdown_started:
+                    self.resume_attempts += 1
+                    try:
+                        self._session = await self._open_socket(handle)
+                    except Exception as exc:
+                        if self.resume_attempts >= _MAX_RESUME_ATTEMPTS or not _transient_disconnect(exc):
+                            return False
+                        await asyncio.sleep(.1)
+                        continue
+                    logger.info("Gemini Live upstream session resumed on the existing voice connection")
+                    self.resumed_connections += 1
+                    self._state = "open"
+                    if restart_sender:
+                        self._sender = asyncio.create_task(self._send_loop(), name="avi-live-uplink")
+                    else:
+                        self._reader = asyncio.create_task(self._read_loop(), name="avi-live-downlink")
+                    return True
+        except TimeoutError:
+            pass
+        return False
 
     async def _send_loop(self) -> None:
         try:
@@ -556,8 +673,15 @@ class GeminiLiveProvider:
                         }
                     )
                 except asyncio.CancelledError:
+                    if self._state == "recovering":
+                        self._uplink.dropped += 1
+                        self.dropped_uplink_chunks = self._uplink.dropped
                     raise
                 except Exception as exc:
+                    if (self._state == "recovering" or session is not self._session or _transient_disconnect(exc)) and await self._resume(session):
+                        self._uplink.dropped += 1
+                        self.dropped_uplink_chunks = self._uplink.dropped
+                        continue
                     await self._fail(exc)
                     return
                 self.sent_uplink_bytes += len(pcm)
@@ -566,25 +690,35 @@ class GeminiLiveProvider:
             raise
 
     async def _read_loop(self) -> None:
-        try:
-            while not self._shutdown_started:
-                session = self._session
-                if session is None:
-                    break
+        while not self._shutdown_started:
+            session = self._session
+            if session is None:
+                if self._recovery is not None and await asyncio.shield(self._recovery):
+                    continue
+                break
+            try:
                 saw_message = False
-                async for message in session.receive():  # type: ignore[attr-defined]
+                async for message in session.receive():
                     saw_message = True
-                    stop = self._handle_message(message)
-                    if stop or self._shutdown_started or self._events.overflowed:
+                    if session is not self._session or self._state == "recovering":
+                        break
+                    if getattr(message, "go_away", None) is not None:
+                        self._note_resumption(message)
+                        if getattr(message, "tool_call", None) is None and await self._resume(session):
+                            break
+                        self._events.push_control(VoiceEvent(kind="error", payload={"code": "go_away"}))
                         await self._shutdown(reader=True)
                         return
-                if not saw_message:
+                    if self._handle_message(message) or self._shutdown_started or self._events.overflowed:
+                        await self._shutdown(reader=True)
+                        return
+                if not saw_message and session is self._session and self._state != "recovering":
                     break
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            await self._fail(exc)
-            return
+            except Exception as exc:
+                if (self._state == "recovering" or session is not self._session or _transient_disconnect(exc)) and await self._resume(session):
+                    continue
+                await self._fail(exc)
+                return
         await self._shutdown(reader=True)
 
     def latest_token_usage(self) -> TokenUsage | None:
@@ -599,9 +733,6 @@ class GeminiLiveProvider:
                 _reported_tokens(getattr(usage, "response_token_count", None)),
             )
         self._note_resumption(message)
-        if getattr(message, "go_away", None) is not None:
-            self._events.push_control(VoiceEvent(kind="error", payload={"code": "go_away"}))
-            return True
         cancellation = getattr(message, "tool_call_cancellation", None)
         if cancellation is not None:
             raw_ids = getattr(cancellation, "ids", None) or ()
@@ -639,6 +770,8 @@ class GeminiLiveProvider:
             if status is not None:
                 self._interaction_status = status
             if getattr(content, "turn_complete", False):
+                if not self._pending_tools and not self._control_writes:
+                    self._checkpoint_fenced = False
                 transcript = getattr(content, "output_transcription", None)
                 text = getattr(transcript, "text", None) if transcript is not None else None
                 self._release_generation()
@@ -718,6 +851,8 @@ class GeminiLiveProvider:
                 VoiceEvent(kind="error", payload={"code": "tool_call_overflow"})
             )
             return
+        self._resume_handle = None
+        self._checkpoint_fenced = True
         self._pending_tools[call_id] = name
         self._events.push_control(
             VoiceEvent(
@@ -730,8 +865,14 @@ class GeminiLiveProvider:
         update = getattr(message, "session_resumption_update", None)
         if update is None:
             return
-        if getattr(update, "resumable", False):
+        self._resume_handle = None
+        if getattr(update, "resumable", False) is True:
             self.resumption_updates += 1
+            handle = getattr(update, "new_handle", None)
+            if (self._resumption_enabled and not self._uncertain_control_write
+                    and not self._checkpoint_fenced and not self._pending_tools
+                    and not self._control_writes and isinstance(handle, str) and 0 < len(handle) <= 8192):
+                self._resume_handle = handle
 
     async def _fail(self, exc: BaseException) -> str:
         """Redact ``exc`` before shutdown clears the key. Return that text."""
@@ -759,6 +900,9 @@ class GeminiLiveProvider:
             self._shutdown_done.clear()
         self._state = "closing"
         self._uplink.close()
+        self._resume_handle = None
+        await self._cancel_task(self._recovery)
+        self._recovery = None
         await self._cancel_task(self._sender)
         self._sender = None
         if not reader:
@@ -784,21 +928,27 @@ class GeminiLiveProvider:
         except Exception:
             return
 
-    async def _close_session(self) -> None:
+    async def _close_session(self, *, keep_client: bool = False) -> bool:
         cm = self._cm
         session = self._session
+        try:
+            async with asyncio.timeout(_RESUME_TIMEOUT):
+                if cm is not None:
+                    await cm.__aexit__(None, None, None)  # type: ignore[attr-defined]
+                elif session is not None:
+                    close = getattr(session, "close", None)
+                    if callable(close):
+                        await close()
+        except Exception:
+            if keep_client:
+                # Keep both references for terminal cleanup. Starting another
+                # transport with an unconfirmed old close could leave two live.
+                return False
         self._cm = None
         self._session = None
-        self._client = None
-        try:
-            if cm is not None:
-                await cm.__aexit__(None, None, None)  # type: ignore[attr-defined]
-            elif session is not None:
-                close = getattr(session, "close", None)
-                if callable(close):
-                    await close()
-        except Exception:
-            return
+        if not keep_client:
+            self._client = None
+        return True
 
     def _remember_redaction_key(self) -> None:
         try:
@@ -815,6 +965,9 @@ class GeminiLiveProvider:
         self._shutdown_done.set()
 
     def _safe(self, exc: BaseException) -> str:
+        if self._resumption_enabled:
+            # SDK exceptions may include a previous checkpoint or request body.
+            return "Live provider transport failed"
         return redact(f"{type(exc).__name__}: {exc}", self._secret)
 
 

@@ -50,9 +50,15 @@ its freeze before traffic resumes. A pre-existing cutover receipt restores the f
 The optional `Hermes loopback qualification` workflow runs on manual dispatch or on
 a pull request carrying the `hermes-loopback` label. It uses two gateway processes, an
 actual WebSocket and a deterministic, tool-free local model. It submits a task twice,
-disconnects, restarts AVI in retrieval-only mode and checks the final result and ordered
-cursor replay after fresh authentication. The job records the candidate SHA, pinned
-Hermes revision, execution count and outcome in the `hermes-avip-evidence` artifact.
+and holds the local model after its first streamed chunk. Before allowing completion,
+the probe requires both a real Hermes `message.delta` and a redacted progress event
+on the authorized AVIP connection. It then stops AVI, releases the model, waits for
+completion and restarts Hermes to discard the in-memory stream. After verifying
+that the old stream returns 404 and the status endpoint retains the result, it
+restarts AVI in retrieval-only mode and checks ordered terminal replay, result
+recovery and rejection of the stale grant. The `hermes-avip-evidence` artifact
+records the candidate SHA, pinned Hermes revision, observed preterminal progress
+count, execution count and separate polling-fallback outcome.
 
 To reproduce locally, prepare the locked Hermes checkout and Python from ADR-012 and
 an AVI environment with `.[dev,hermes]` installed. Use a host with an available TCP port
