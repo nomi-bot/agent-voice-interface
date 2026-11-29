@@ -377,6 +377,7 @@ class GeminiLiveProvider:
         self.resumed_connections = 0
         self._checkpoint_fenced = False
         self._control_writes = 0
+        self._uncertain_control_write = False
         self._uplink = _ChunkQueue(max_uplink_chunks)
         self._events = _EventQueue(max_audio_events, max_control_events)
         self._resampler = StreamingResampler(output_rate_hz, AVIP_SAMPLE_RATE_HZ)
@@ -476,6 +477,12 @@ class GeminiLiveProvider:
         self._control_writes += 1
         try:
             await self._session.send_tool_response(function_responses=response)  # type: ignore[attr-defined]
+        except asyncio.CancelledError:
+            # An outer timeout may abandon this await after the write was
+            # accepted. Keep the voice running, but no later checkpoint can
+            # establish the disposition of that particular tool response.
+            self._uncertain_control_write = True
+            raise
         except Exception as exc:
             self._pending_tools[call_id] = name
             failure = await self._fail(exc)
@@ -521,6 +528,9 @@ class GeminiLiveProvider:
         self._control_writes += 1
         try:
             await self._session.send_client_content(turns=None, turn_complete=True)  # type: ignore[attr-defined]
+        except asyncio.CancelledError:
+            self._uncertain_control_write = True
+            raise
         except Exception as exc:
             failure = await self._fail(exc)
         finally:
@@ -619,9 +629,12 @@ class GeminiLiveProvider:
         # credentials and tool declarations selected on initial connection.
         try:
             async with asyncio.timeout(_RESUME_TIMEOUT):
-                if restart_sender:
-                    await self._cancel_task(self._sender)
-                await self._close_session(keep_client=True)
+                # The task that detected the loss resumes its own loop. Stop
+                # its peer explicitly: closing an SDK socket need not wake a
+                # pending receive/write promptly, even when close succeeds.
+                await self._cancel_task(self._sender if restart_sender else self._reader)
+                if not await self._close_session(keep_client=True):
+                    return False
                 while self.resume_attempts < _MAX_RESUME_ATTEMPTS and not self._shutdown_started:
                     self.resume_attempts += 1
                     try:
@@ -636,6 +649,8 @@ class GeminiLiveProvider:
                     self._state = "open"
                     if restart_sender:
                         self._sender = asyncio.create_task(self._send_loop(), name="avi-live-uplink")
+                    else:
+                        self._reader = asyncio.create_task(self._read_loop(), name="avi-live-downlink")
                     return True
         except TimeoutError:
             pass
@@ -854,7 +869,8 @@ class GeminiLiveProvider:
         if getattr(update, "resumable", False) is True:
             self.resumption_updates += 1
             handle = getattr(update, "new_handle", None)
-            if (self._resumption_enabled and not self._checkpoint_fenced and not self._pending_tools
+            if (self._resumption_enabled and not self._uncertain_control_write
+                    and not self._checkpoint_fenced and not self._pending_tools
                     and not self._control_writes and isinstance(handle, str) and 0 < len(handle) <= 8192):
                 self._resume_handle = handle
 
@@ -912,22 +928,27 @@ class GeminiLiveProvider:
         except Exception:
             return
 
-    async def _close_session(self, *, keep_client: bool = False) -> None:
+    async def _close_session(self, *, keep_client: bool = False) -> bool:
         cm = self._cm
         session = self._session
+        try:
+            async with asyncio.timeout(_RESUME_TIMEOUT):
+                if cm is not None:
+                    await cm.__aexit__(None, None, None)  # type: ignore[attr-defined]
+                elif session is not None:
+                    close = getattr(session, "close", None)
+                    if callable(close):
+                        await close()
+        except Exception:
+            if keep_client:
+                # Keep both references for terminal cleanup. Starting another
+                # transport with an unconfirmed old close could leave two live.
+                return False
         self._cm = None
         self._session = None
         if not keep_client:
             self._client = None
-        try:
-            if cm is not None:
-                await cm.__aexit__(None, None, None)  # type: ignore[attr-defined]
-            elif session is not None:
-                close = getattr(session, "close", None)
-                if callable(close):
-                    await close()
-        except Exception:
-            return
+        return True
 
     def _remember_redaction_key(self) -> None:
         try:
