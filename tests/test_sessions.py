@@ -9,17 +9,26 @@ import httpx
 
 from avi.main import app
 from avi.agents.mock import MockAgentAdapter
-from avi.core.session import SessionLimits
+from avi.core.session import ControlSession, SessionLimits
+from avi.transports.base import TransportDisconnected
 
 
 @asynccontextmanager
-async def connection(origin="http://localhost:8000", send_hook=None):
+async def connection(
+    origin="http://localhost:8000",
+    send_hook=None,
+    *,
+    path="/ws",
+    extra_headers=None,
+):
     """Drive the real ASGI WebSocket endpoint without threads or network."""
     incoming, outgoing = asyncio.Queue(), asyncio.Queue()
     headers = [] if origin is None else [(b"origin", origin.encode())]
+    if extra_headers:
+        headers.extend(extra_headers)
     scope = {
         "type": "websocket", "asgi": {"version": "3.0"},
-        "scheme": "ws", "path": "/ws", "raw_path": b"/ws",
+        "scheme": "ws", "path": path, "raw_path": path.encode(),
         "query_string": b"", "headers": headers,
         "client": ("127.0.0.1", 1234), "server": ("127.0.0.1", 8000),
         "subprotocols": [], "state": {},
@@ -224,7 +233,9 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_session_limits_reject_unbounded_or_invalid_settings(self):
         for name in ("pending_operations", "pending_replies", "send_timeout",
                      "idle_timeout", "operation_timeout", "cleanup_timeout"):
-            values = (0, -1, 0.5) if name.startswith("pending_") else (0, -1, float("inf"), float("nan"))
+            values = (0, -1, 0.5, True) if name.startswith("pending_") else (
+                0, -1, True, float("inf"), float("nan")
+            )
             for value in values:
                 with self.subTest(name=name, value=value):
                     with self.assertRaises(ValueError):
@@ -336,3 +347,70 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             async with connection(origin) as (_, outgoing):
                 event = await asyncio.wait_for(outgoing.get(), timeout=1)
                 self.assertEqual(event, {"type": "websocket.close", "code": 1008, "reason": ""})
+
+    async def test_headless_local_token_allows_missing_origin_but_never_foreign_origin(self):
+        token = "local-dev-secret-token"
+        auth = [(b"authorization", f"Bearer {token}".encode())]
+        with patch("avi.main.LOCAL_CLIENT_TOKEN", token):
+            async with app.router.lifespan_context(app):
+                for path in ("/ws", "/ws/avip"):
+                    with self.subTest(path=path):
+                        async with connection(origin=None, path=path, extra_headers=auth) as (_, outgoing):
+                            self.assertEqual((await outgoing.get())["type"], "websocket.accept")
+
+                        wrong = [(b"authorization", b"Bearer wrong")]
+                        async with connection(origin=None, path=path, extra_headers=wrong) as (_, outgoing):
+                            event = await asyncio.wait_for(outgoing.get(), timeout=1)
+                            self.assertEqual(event, {"type": "websocket.close", "code": 1008, "reason": ""})
+
+                        async with connection(
+                            origin="https://untrusted.example", path=path, extra_headers=auth
+                        ) as (_, outgoing):
+                            event = await asyncio.wait_for(outgoing.get(), timeout=1)
+                            self.assertEqual(event, {"type": "websocket.close", "code": 1008, "reason": ""})
+
+    async def test_cancel_task_is_not_blocked_by_slow_submit(self):
+        entered = asyncio.Event()
+
+        class SlowSecondSubmitAgent(MockAgentAdapter):
+            def __init__(self):
+                super().__init__(delay=60)
+                self.calls = 0
+
+            async def submit(self, request: str):
+                self.calls += 1
+                if self.calls == 2:
+                    entered.set()
+                    await asyncio.Event().wait()
+                return await super().submit(request)
+
+        with patch("avi.main.MockAgentAdapter", SlowSecondSubmitAgent):
+            async with app.router.lifespan_context(app):
+                async with connection() as (incoming, outgoing):
+                    await outgoing.get()
+                    await reply(outgoing)
+                    await send(incoming, {"type": "submit", "request": "first"})
+                    run = await reply(outgoing)
+                    await send(incoming, {"type": "submit", "request": "blocks"})
+                    await asyncio.wait_for(entered.wait(), 1)
+                    await send(incoming, {"type": "cancel_task", "run_id": run["id"]})
+                    cancelled = await reply(outgoing)
+                    self.assertEqual(cancelled["status"], "cancelled")
+
+    async def test_close_agent_on_exit_false_preserves_shared_agent(self):
+        class MemoryTransport:
+            async def receive(self) -> dict:
+                raise TransportDisconnected
+
+            async def send(self, event: dict) -> None:
+                pass
+
+            async def close(self, code: int, reason: str) -> None:
+                pass
+
+        agent = MockAgentAdapter(delay=60)
+        session = ControlSession(agent, MemoryTransport(), close_agent_on_exit=False)
+        await session.run({"type": "ready"})
+        run = await agent.submit("still open")
+        self.assertEqual(run.status, "running")
+        await agent.close()

@@ -131,6 +131,13 @@ Correlate with `session_id`, `turn_id`, `response_id`, `run_id` and
 - `cancel` asks an agent adapter to cancel a run when that adapter supports
   cancellation. The run outcome is `cancelled`.
 - `fail` records a terminal failure of a response or a run. It is not cancel.
+- Asynchronous `AgentRun` progress/completion updates reach an active voice
+  session through capability-gated `VoiceProvider.inject_context(...)` under
+  explicit turn-taking arbitration (`wait_for_turn_complete` default, `interrupt`,
+  or `client_only`). When a turn is active under `wait_for_turn_complete`,
+  notifications are bounded and flushed on transition back to `idle`; if the
+  provider does not advertise `context_injection`, updates fall back to
+  client-only delivery.
 
 Disconnecting or closing a `VoiceSession` must not cancel an `AgentRun`.
 That includes `lose_transport` and `cleanup`.

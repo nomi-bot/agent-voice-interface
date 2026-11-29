@@ -1,4 +1,5 @@
 """Local-only development gateway. This skeleton has no live voice provider."""
+import hmac
 import os
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
@@ -22,7 +23,31 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="AVI development gateway", lifespan=lifespan)
 ALLOWED_ORIGINS = {"http://localhost:8000", "http://127.0.0.1:8000"}
+# Optional opt-in token for non-browser local clients (e.g. Python SDK/simulator).
+# Remains None by default so missing-Origin requests fail closed under ADR-005.
+LOCAL_CLIENT_TOKEN: str | None = None
 SESSION_LIMITS = SessionLimits()
+
+
+def _authorize_local_websocket(websocket: WebSocket) -> bool:
+    """Defense in depth for local development; this is not remote authentication.
+
+    Browser requests carry an Origin header and must match ALLOWED_ORIGINS.
+    Headless local clients without an Origin header are accepted only when an
+    explicit LOCAL_CLIENT_TOKEN is configured and matched via Bearer auth.
+    """
+    origin = websocket.headers.get("origin")
+    if origin is not None:
+        return origin in ALLOWED_ORIGINS
+    if not LOCAL_CLIENT_TOKEN:
+        return False
+    auth = websocket.headers.get("authorization", "")
+    prefix = "Bearer "
+    if not auth.startswith(prefix):
+        return False
+    return hmac.compare_digest(auth[len(prefix):], LOCAL_CLIENT_TOKEN)
+
+
 # Development demo only. Not a general file server. Names below are the only
 # files the route reads. A wheel install carries them in ``avi/_browser``.
 # A source checkout uses ``clients/browser`` when that package directory is
@@ -122,8 +147,7 @@ async def voice_asset(asset: str):
 
 @app.websocket("/ws")
 async def session(websocket: WebSocket):
-    # Defense in depth for local development; this is not remote authentication.
-    if websocket.headers.get("origin") not in ALLOWED_ORIGINS:
+    if not _authorize_local_websocket(websocket):
         await websocket.close(code=1008)
         return
     await websocket.accept()
@@ -140,10 +164,9 @@ async def session(websocket: WebSocket):
 
 @app.websocket("/ws/avip")
 async def avip_session(websocket: WebSocket):
-    # Defense in depth for local development; this is not remote authentication.
-    # This path speaks only the AVIP handshake. It does not run legacy control
-    # messages and it does not create agent runs.
-    if websocket.headers.get("origin") not in ALLOWED_ORIGINS:
+    # This path speaks only the AVIP handshake and media frames. It does not run
+    # legacy control messages and it does not create agent runs.
+    if not _authorize_local_websocket(websocket):
         await websocket.close(code=1008)
         return
     await websocket.accept()

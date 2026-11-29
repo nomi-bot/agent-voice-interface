@@ -26,8 +26,13 @@ class MockAgentAdapter:
         return run
 
     async def _execute(self, run_id: str, request: str) -> None:
-        await asyncio.sleep(self.delay)
-        self._runs[run_id] = Run(run_id, "completed", f"Mock completed: {request}")
+        try:
+            await asyncio.sleep(self.delay)
+            self._runs[run_id] = Run(run_id, "completed", f"Mock completed: {request}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._runs[run_id] = Run(run_id, "failed", str(exc))
 
     async def status(self, run_id: str) -> Run:
         return self._runs[run_id]
@@ -41,5 +46,17 @@ class MockAgentAdapter:
         return self._runs[run_id]
 
     async def close(self) -> None:
-        for run_id in self._runs:
-            await self.cancel(run_id)
+        running = [
+            run_id for run_id, run in self._runs.items() if run.status == "running"
+        ]
+        if not running:
+            return
+        for run_id in running:
+            self._tasks[run_id].cancel()
+        await asyncio.gather(
+            *(self._tasks[run_id] for run_id in running),
+            return_exceptions=True,
+        )
+        for run_id in running:
+            if self._runs[run_id].status == "running":
+                self._runs[run_id] = Run(run_id, "cancelled")

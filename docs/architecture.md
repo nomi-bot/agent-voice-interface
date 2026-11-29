@@ -4,17 +4,19 @@ This page describes executable behavior. See the [target architecture](architect
 and [canonical roadmap](roadmap/milestones.md) for planned changes.
 
 Browser / future robot → TransportAdapter → VoiceOrchestrator →
-VoiceProvider and AgentAdapter. DeviceAdapter describes hardware capabilities.
+VoiceProvider and AgentAdapter. DeviceActionAdapter defines typed gateway-side
+device action requests; audio capture/playback stays in Client SDKs.
 
 The control plane uses Python asyncio and FastAPI. Current executable scope is a
 local JSON WebSocket with session-owned mock tasks, plus `/ws/avip` for the AVIP
 handshake and mock PCM frames. `VoiceProvider` is implemented by
-`GeminiLiveProvider`, and the AVIP path does not call it. DeviceAdapter remains
+`GeminiLiveProvider`, and the AVIP path does not call it. DeviceActionAdapter remains
 a contract only. The Gemini Live compatibility spike is
 [ADR-011](adr/011-gemini-live-compatibility.md); the adapter notes are in
 [the provider record](providers/gemini-live.md). The orchestrator contains no
-Hermes-specific logic. Agent submission returns a run immediately; status and
-cancellation are capability-gated. Future adapters must never block the event loop.
+Hermes-specific logic. Agent submission returns a run immediately; status,
+cancellation, response cancellation, and async context injection are
+capability-gated. Future adapters must never block the event loop.
 
 `/ws` is the legacy control plane described below. `/ws/avip` runs one session
 driver for every device label: `session.start` to `session.ready`, then JSON
@@ -27,16 +29,24 @@ counts accepted sockets on both paths in this process. It is not a durable
 session table. The normative close codes and error envelopes are in the
 [AVIP draft](protocols/avip-v1.md).
 
-`ControlSession` owns a receiver, one sequential agent worker, and one writer in
+Local WebSocket security checks `Origin` against loopback origins whenever present
+(blocking foreign browser origins). Headless local clients without an `Origin` header
+fail closed unless an explicit `LOCAL_CLIENT_TOKEN` is configured and matched via
+`Authorization: Bearer <token>`. This remains local defense in depth, not remote auth.
+
+`ControlSession` owns a receiver, an operations worker (`submit`/`status`), a
+dedicated cancellation worker (`cancel_task`/`cancel_response`), and a writer in
 an asyncio task group. Bounded operation/reply queues keep adapter latency and
 transport backpressure from accumulating unbounded work. The receiver handles
-`ping` and `stop_playback` directly; they can overtake agent replies. Disconnect,
-idle expiry and send failure cancel the sibling tasks before closing the agent.
-Operation, send and cleanup deadlines are distinct; an operation timeout returns
-an error without being reported as an idle timeout. Async adapters must propagate
-cancellation and clean up their own resources, including any remote submission
-whose result is unknown after a timeout. Python cannot forcibly stop a coroutine
-that suppresses cancellation or blocks the event loop.
+`ping` and `stop_playback` directly; they can overtake agent replies, and
+cancellations do not wait behind slow submissions. Disconnect, idle expiry and
+send failure cancel the sibling tasks before closing the session-owned agent
+(`close_agent_on_exit=True`, reserved to flip once durable run ownership replaces
+legacy session-owned cleanup). Operation, send and cleanup deadlines are distinct;
+an operation timeout returns an error without being reported as an idle timeout.
+Async adapters must propagate cancellation and clean up their own resources,
+including any remote submission whose result is unknown after a timeout. Python
+cannot forcibly stop a coroutine that suppresses cancellation or blocks the event loop.
 
 Stopping playback, cancelling a model response, and cancelling an agent run are
 separate operations. A provider interruption should flush client playback without
