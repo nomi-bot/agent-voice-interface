@@ -28,6 +28,11 @@ jobs:
           git -C "$RUNNER_TEMP/hermes" fetch --depth=1 --no-tags https://github.com/NousResearch/hermes-agent.git 0f602c5f6f18615632535251d62a2db74ce93b69
           git -C "$RUNNER_TEMP/hermes" checkout --detach FETCH_HEAD
           uv sync --project "$RUNNER_TEMP/hermes" --python 3.14.10 --locked --extra messaging --no-dev
+      - name: Prove spoken benchmark controls against the real Hermes API
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/hermes/.venv/bin/python" docs/roadmap/delivery/evidence/probe_hermes_runs.py \
+            "$RUNNER_TEMP/hermes" --cohort-controls | tee "$RUNNER_TEMP/hermes-cohort-controls.json"
       - name: Check real AVIP to Hermes recovery
         run: |
           PYTHONPATH=src "$RUNNER_TEMP/hermes/.venv/bin/python" docs/roadmap/delivery/evidence/probe_hermes_avip.py \
@@ -36,5 +41,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: hermes-avip-evidence
-          path: ${{ runner.temp }}/hermes-avip-evidence.json
+          path: |
+            ${{ runner.temp }}/hermes-avip-evidence.json
+            ${{ runner.temp }}/hermes-cohort-controls.json
           if-no-files-found: error

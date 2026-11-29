@@ -24,17 +24,20 @@ SOURCE = Path(__file__).resolve().parents[4]
 
 
 @contextmanager
-def avi_gateway(python, state, origin, key, *, read_only=False):
+def avi_gateway(python, state, origin, key, *, read_only=False, approved_queries=None, live_env=None):
     # Fail if another local process owns the public CLI's fixed port.
     with socket.socket() as check:
         check.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         check.bind(("127.0.0.1", 8000))
-    options = ["--read-only"] if read_only else ["--allow-query", upstream.PROGRESS]
+    if approved_queries is None:
+        approved_queries = [upstream.PROGRESS]
+    options = ["--read-only"] if read_only else [part for query in approved_queries for part in ("--allow-query", query)]
     env = {
         "PATH": os.defpath,
         "PYTHONPATH": str(SOURCE / "src"),
         "HERMES_API_KEY": key,
         "PYTHONUNBUFFERED": "1",
+        **(live_env or {}),
     }
     process = subprocess.Popen([
         str(python.absolute()), "-m", "avi.local_gateway", "--state-dir", str(state),

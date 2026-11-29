@@ -79,3 +79,79 @@ The default invocation prints a skip without connecting. Missing fixtures or loc
 | Human spoken accuracy | Initially `unreviewed`. Listen to the private follow-up WAV, compare it to the expected synthetic answer, and separately record correct, incorrect or indeterminate. Keep task content and recordings out of the shared report. |
 
 This probe covers the positive, credentialed transport path. Denied tasks, upstream failures, acoustic playback latency and physical devices have separate acceptance gates. To validate the probe offline, run `python -m unittest discover -s tests -p test_spoken_qualification.py -v`.
+
+### Prerecorded qualification cohort on macOS or Linux
+
+The cohort uses real Gemini Live and a pinned local Hermes API server with a
+deterministic model. It creates a fresh Hermes process, grant, database and
+execution counter for each trial. The controlled Hermes model answers the
+positive query with the expected synthetic value, disables model tools, and
+returns HTTP 400 for the failure fixture. The launcher excludes the denial
+query from its exact-query allowlist.
+
+The default round reserves 20 independent positive sessions using the **same
+prerecorded command** and two negative-control sessions. Results characterize
+repeatability for that command and model configuration. A full round can incur
+up to 22 Gemini Live sessions with a 150-second deadline each. A one-session
+positive pilot (`--positive-count 1 --group positive`) can validate the setup
+in a different output directory. Its result stays separate from the full round.
+
+**Mac handoff for Antigravity.** Use the repository revision identified in the
+handoff and run from its root. Set `AVI_PYTHON` to the Python 3.12+ interpreter
+with this checkout and `[gemini-live,hermes]` installed, `HERMES_CHECKOUT` to
+the pinned ADR-012 checkout, and `HERMES_PYTHON` to its locked Python 3.14.10
+environment. The local operator supplies the approved `GEMINI_API_KEY` and
+`GEMINI_LIVE_MODEL` privately in the shell environment. Hermes receives a new
+ephemeral test key for each session. Port 8000 must be free. Use two new local
+paths outside the repository for the synthetic inputs and private review
+directory. The Mac uses its local speech synthesizer. No microphone is opened.
+
+```sh
+"$AVI_PYTHON" scripts/generate_spoken_fixtures.py --output-dir "$AVI_WAV_DIR"
+"$AVI_PYTHON" scripts/generate_spoken_fixtures.py --output-dir "$AVI_WAV_DIR" --verify
+
+COHORT=docs/roadmap/delivery/evidence/spoken_cohort.py
+PYTHONPATH=src "$HERMES_PYTHON" "$COHORT" run --live \
+  --fixtures "$AVI_WAV_DIR" --output "$AVI_PRIVATE_ROUND" \
+  --hermes-checkout "$HERMES_CHECKOUT" --avi-python "$AVI_PYTHON"
+```
+
+After an interrupted run, repeat the final command with `--resume`. The runner
+checks the fixture manifest digest, model, SDK, checkout and cohort plan. It
+skips every reserved trial, including interrupted or timed-out sessions. All
+attempts remain in the denominator. A setup failure before opening a session
+stays unattempted and prevents qualification of an incomplete cohort.
+
+**Human listening.** For each machine-verified positive trial, listen to the
+private follow-up WAV (for example `afplay "$AVI_PRIVATE_ROUND/positive-01.wav"`).
+Mark *correct* only if the reply clearly conveys the fixture's expected answer
+without a conflicting answer, *incorrect* for a wrong or unrelated reply, and
+*indeterminate* for unclear or inaudible speech. Enter a listener's actual
+verdict for each clip. The runner binds that one-time decision to the file's
+SHA-256 and invalidates the review if the file changes.
+
+```sh
+PYTHONPATH=src "$HERMES_PYTHON" "$COHORT" review --output "$AVI_PRIVATE_ROUND" \
+  --trial positive-01 --verdict correct
+PYTHONPATH=src "$HERMES_PYTHON" "$COHORT" report --output "$AVI_PRIVATE_ROUND" --require-pass
+```
+
+The shared JSON reports single-execution, exact retained-result and speech
+review evidence without audio, raw answers, grants or service identifiers.
+Share the final summary only. Keep the private output folder and recordings
+on the operator's machine.
+
+| Gate | Required observation |
+|---|---|
+| Positive numerator | Exactly one admitted matching task and one controlled Hermes model call, zero advertised model tools, expected retained result, acknowledged submit and result replies, subsequent downlink PCM, and a human-confirmed correct answer. |
+| Positive denominator | Every reserved positive attempt, including connect failures, timeouts, ambiguous receipts, wrong answers and indeterminate speech. Target 19/20 or better with all 20 attempted and no outstanding review of a machine-verified result. |
+| Intentional denial | Fresh session, acknowledgement for the exact excluded query, zero admitted tasks, zero Hermes model calls. |
+| Upstream failure | Separate fresh session, exactly one matching admission and confirmed upstream terminal failure, with at least one matching controlled model call. Provider retries of the injected failure appear in its independent count. |
+| Evidence limit | Browser acoustics, live-microphone performance, other voices and broad query accuracy require separate data. A pending or skipped round supplies no live success-rate claim. |
+
+The credential-free `hermes-loopback` CI job also runs the pinned Hermes API
+server with the same deterministic model controls. It requires the exact
+positive output and a terminal `failed` state for the injected HTTP 400.
+To repeat this upstream check before a live pilot, run
+`"$HERMES_PYTHON" docs/roadmap/delivery/evidence/probe_hermes_runs.py "$HERMES_CHECKOUT" --cohort-controls`.
+A failure of that check leaves the associated live negative control unqualified.
