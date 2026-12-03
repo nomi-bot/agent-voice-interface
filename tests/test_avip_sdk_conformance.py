@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import secrets
 import subprocess
 import tempfile
 import time
@@ -207,6 +208,7 @@ class SdkConformanceTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(await self._bytes(outgoing), expected)
 
     async def test_live_python_and_browser_clients_match_on_one_gateway(self):
+        self.enterContext(patch.dict(os.environ, {"LOCAL_CLIENT_TOKEN": secrets.token_urlsafe(32)}))
         payload = bytes.fromhex(MEDIA["vectors"][0]["payload_hex"])
         expected = pack_frame(AUDIO_DOWNLINK, 0, 0, payload)
         port = _free_port()

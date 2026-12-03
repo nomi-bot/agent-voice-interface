@@ -2,17 +2,21 @@
 
 The simulator uses the installed Python SDK and the browser's `/ws/avip` endpoint. Its fake microphone emits one deterministic 640-byte frame of 16 kHz mono PCM every 20 ms, plus network time. The SDK assigns each frame's sequence and timestamp. The fake speaker retains at most eight frames. It stops locally and flushes only the active generation on a matching `response.interrupted` event.
 
-Install the checkout and start the shared mock gateway from the repository root.
+Install the checkout and start a loopback mock gateway. These commands share a fresh headless transport bearer between the gateway and simulator in the same shell.
 
 ```sh
 python -m pip install -e .
-AVIP_MOCK_MEDIA=1 python -m uvicorn avi.main:app --host 127.0.0.1 --port 8000 --ws-max-size 16384 --ws-max-queue 16
+export LOCAL_CLIENT_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+AVIP_MOCK_MEDIA=1 python -m uvicorn avi.main:app --host 127.0.0.1 --port 8000 --ws-max-size 16384 --ws-max-queue 16 &
+avi_gateway_pid=$!
 ```
 
-Run a finite session in a second terminal.
+After the gateway reports startup, run a finite session in the same shell.
 
 ```sh
 python -m avip_client.simulator ws://127.0.0.1:8000/ws/avip --frames 24 --scenario normal
+kill "$avi_gateway_pid"
+unset LOCAL_CLIENT_TOKEN
 ```
 
 | Scenario | Behavior |

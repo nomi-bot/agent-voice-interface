@@ -5,11 +5,10 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from ipaddress import ip_address
 import re
-from urllib.parse import urlsplit
 
 from avip_client.errors import AvipError
 from avip_client.messages import PROTOCOL
-from avip_client.session import AvipClient
+from avip_client.session import AvipClient, loopback_endpoint
 
 
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
@@ -31,24 +30,9 @@ class RetainedRunResult:
     result: str | None
 
 
-def _loopback_endpoint(url: str) -> tuple:
-    try:
-        parts = urlsplit(url)
-        host = ip_address(parts.hostname or "")
-        if (
-            parts.scheme in {"ws", "wss"} and host.is_loopback and parts.path == "/ws/avip"
-            and parts.username is None and parts.password is None and not parts.query
-            and not parts.fragment and parts.port != 0
-        ):
-            return host, parts.port or (443 if parts.scheme == "wss" else 80)
-    except (TypeError, ValueError):
-        pass
-    raise AvipError("invalid_run_result_endpoint")
-
-
 @asynccontextmanager
-async def _authenticated(url: str, token: str, origin: str, *, discover: bool = False):
-    host, port = _loopback_endpoint(url)
+async def _authenticated(url: str, token: str, origin: str | None, *, discover: bool = False):
+    host, port = loopback_endpoint(url)
     if type(token) is not str or _GRANT.fullmatch(token) is None:
         raise AvipError("invalid_run_grant")
     requested = {_CAPABILITY: True}
@@ -77,7 +61,7 @@ async def _authenticated(url: str, token: str, origin: str, *, discover: bool = 
 
 
 async def list_recent_runs(
-    url: str, *, token: str, origin: str = "http://127.0.0.1:8000",
+    url: str, *, token: str, origin: str | None = None,
 ) -> tuple[RecentRun, ...]:
     """Discover bounded, owner-visible run IDs on a fresh loopback session."""
     async with _authenticated(url, token, origin, discover=True) as client:
@@ -106,7 +90,7 @@ async def list_recent_runs(
 
 
 async def lookup_run_result(
-    url: str, *, run_id: str, token: str, origin: str = "http://127.0.0.1:8000",
+    url: str, *, run_id: str, token: str, origin: str | None = None,
 ) -> RetainedRunResult:
     """Authenticate and read once, after explicit capability negotiation."""
     if type(run_id) is not str or _RUN_ID.fullmatch(run_id) is None:

@@ -8,10 +8,12 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import secrets
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from avi.core.avip_session import AvipSession
 from avi.core.session import SessionLimits
@@ -357,6 +359,7 @@ class GatewayTelemetryTests(unittest.IsolatedAsyncioTestCase):
 
 class LiveMockProbeTests(unittest.IsolatedAsyncioTestCase):
     async def test_headless_and_browser_probes_skip_without_secrets(self):
+        self.enterContext(patch.dict(os.environ, {"LOCAL_CLIENT_TOKEN": secrets.token_urlsafe(32)}))
         port = _free_port()
         log = tempfile.TemporaryFile(mode="w+")
         env = os.environ.copy()

@@ -11,11 +11,13 @@ import os
 from pathlib import Path
 import platform
 import resource
+import secrets
 import shlex
 import socket
 import subprocess
 import sys
 import time
+from unittest.mock import patch
 from urllib.request import ProxyHandler, build_opener
 
 from avip_client.framing import AUDIO_DOWNLINK, NOMINAL_CHUNK_US, NOMINAL_PAYLOAD_BYTES
@@ -27,7 +29,7 @@ FRAME_SECONDS = NOMINAL_CHUNK_US / 1_000_000
 
 
 @contextmanager
-def gateway():
+def gateway(token):
     """Reserve a loopback port and pass its fd to a dedicated mock-only process."""
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -35,7 +37,7 @@ def gateway():
         command = [sys.executable, "-m", "uvicorn", "avi.main:app", "--fd",
                    str(listener.fileno()), "--log-level", "warning", "--no-access-log",
                    "--ws-max-size", "16384", "--ws-max-queue", "16"]
-        env = {"PATH": os.defpath, "AVIP_MOCK_MEDIA": "1", "PYTHONPATH": str(ROOT / "src")}
+        env = {"LOCAL_CLIENT_TOKEN": token, "PATH": os.defpath, "AVIP_MOCK_MEDIA": "1", "PYTHONPATH": str(ROOT / "src")}
         proc = subprocess.Popen(command, env=env, cwd=ROOT, pass_fds=(listener.fileno(),))
         try:
             opener = build_opener(ProxyHandler({}))
@@ -133,7 +135,8 @@ def main():
     with_start = time.monotonic()
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     try:
-        with gateway() as url:
+        token = secrets.token_urlsafe(32)
+        with gateway(token) as url, patch.dict(os.environ, {"LOCAL_CLIENT_TOKEN": token}):
             counts = asyncio.run(exercise(url, args.clients, args.seconds, args.reconnect_seconds))
     except Exception as exc:
         error = type(exc).__name__

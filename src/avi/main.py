@@ -34,7 +34,7 @@ app = FastAPI(title="AVI development gateway", lifespan=lifespan)
 ALLOWED_ORIGINS = {"http://localhost:8000", "http://127.0.0.1:8000"}
 # Optional opt-in token for non-browser local clients (e.g. Python SDK/simulator).
 # Remains None by default so missing-Origin requests fail closed under ADR-005.
-LOCAL_CLIENT_TOKEN: str | None = None
+LOCAL_CLIENT_TOKEN: str | None = os.environ.get("LOCAL_CLIENT_TOKEN")
 SESSION_LIMITS = SessionLimits()
 
 

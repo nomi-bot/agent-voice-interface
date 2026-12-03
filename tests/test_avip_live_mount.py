@@ -10,6 +10,7 @@ import json
 import os
 from contextlib import contextmanager, suppress
 from pathlib import Path
+import secrets
 import socket
 import subprocess
 import sys
@@ -822,6 +823,9 @@ def _assert_downlink_frame(message):
 
 
 class LiveGatewayTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {"LOCAL_CLIENT_TOKEN": secrets.token_urlsafe(32)}))
+
     async def test_silence_uplink_stays_open(self):
         """Silence is not a prompt. The socket must stay up. Audio is optional."""
 

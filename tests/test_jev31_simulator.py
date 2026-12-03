@@ -2,10 +2,13 @@
 
 import asyncio
 import json
+import os
+import secrets
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from avip_client import AUDIO_DOWNLINK, AudioFrame, pack_frame
 from avip_client.simulator import Speaker, mock_pcm, run_simulation
@@ -49,6 +52,7 @@ class SimulatorSpeakerTests(unittest.TestCase):
 
 class SimulatorGatewayTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.enterContext(patch.dict(os.environ, {"LOCAL_CLIENT_TOKEN": secrets.token_urlsafe(32)}))
         port = _free_port()
         self.url = f"ws://127.0.0.1:{port}/ws/avip"
         log = self.enterContext(tempfile.TemporaryFile(mode="w+"))

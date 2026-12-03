@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import secrets
 import socket
 import subprocess
 import tempfile
@@ -92,8 +93,31 @@ async def request(client, operation, **fields):
     return await client.recv()
 
 
+@asynccontextmanager
+async def loopback_gateway():
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        server = uvicorn.Server(uvicorn.Config(app, access_log=False, log_level="error", proxy_headers=False))
+        task = asyncio.create_task(server.serve(sockets=[listener]))
+        try:
+            async with asyncio.timeout(5):
+                while not server.started:
+                    if task.done():
+                        await task
+                        raise RuntimeError("fixture gateway failed to start")
+                    await asyncio.sleep(0.01)
+            yield listener.getsockname()[1]
+        finally:
+            server.should_exit = True
+            await asyncio.wait_for(task, 5)
+
+
 class LongVoiceTaskQualification(unittest.IsolatedAsyncioTestCase):
     async def test_voice_task_across_interruption_and_reconnect(self):
+        transport_token = secrets.token_urlsafe(32)
+        self.enterContext(patch("avi.main.LOCAL_CLIENT_TOKEN", transport_token))
+        self.enterContext(patch.dict(os.environ, {"LOCAL_CLIENT_TOKEN": transport_token}))
         long = os.environ.get("AVI_TEST_LONG_TASK") == "1"
         backend = TimedBackend(61 if long else 2)
         providers = []
@@ -111,24 +135,7 @@ class LongVoiceTaskQualification(unittest.IsolatedAsyncioTestCase):
         ))
         self.enterContext(patch.object(app.state, "durable_runtime", runtime, create=True))
         self.enterContext(patch("avi.main.attach_voice", side_effect=mount))
-        listener = self.enterContext(socket.socket())
-        listener.bind(("127.0.0.1", 0))
-        listener.listen()
-        port = listener.getsockname()[1]
-        server = uvicorn.Server(uvicorn.Config(app, access_log=False, log_level="error", proxy_headers=False))
-        server_task = asyncio.create_task(server.serve(sockets=[listener]))
-
-        async def shutdown():
-            server.should_exit = True
-            await asyncio.wait_for(server_task, 5)
-
-        self.addAsyncCleanup(shutdown)
-        async with asyncio.timeout(5):
-            while not server.started:
-                if server_task.done():
-                    server_task.result()
-                    self.fail("gateway did not start")
-                await asyncio.sleep(0.01)
+        port = await self.enterAsyncContext(loopback_gateway())
         token = (directory / "client.grant").read_text().strip()
         sessions = []
 

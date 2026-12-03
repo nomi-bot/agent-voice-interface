@@ -162,7 +162,7 @@ async def run_simulation(
     *,
     frames: int = 24,
     scenario: str = "normal",
-    origin: str = "http://127.0.0.1:8000",
+    origin: str | None = None,
 ) -> SimulationReport:
     """Drive a finite paced microphone with a mirror or independent streaming provider."""
     sessions = _session_lengths(frames, scenario)
@@ -214,7 +214,7 @@ async def run_simulation(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run a finite AVIP audio simulation.")
     parser.add_argument("url", help="Gateway WebSocket URL")
-    parser.add_argument("--origin", default="http://127.0.0.1:8000")
+    parser.add_argument("--origin", help="Explicit browser Origin for compatibility testing")
     parser.add_argument("--frames", type=int, default=24)
     parser.add_argument("--scenario", choices=_SCENARIOS, default="normal")
     args = parser.parse_args(argv)

@@ -13,6 +13,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+from unittest.mock import patch
 
 from avip_client.errors import AvipError
 from avip_client.session import AvipClient
@@ -37,6 +38,7 @@ def avi_gateway(python, state, origin, key, *, read_only=False, approved_queries
         "PYTHONPATH": str(SOURCE / "src"),
         "HERMES_API_KEY": key,
         "PYTHONUNBUFFERED": "1",
+        "LOCAL_CLIENT_TOKEN": secrets.token_urlsafe(32),
         **(live_env or {}),
     }
     process = subprocess.Popen([
@@ -55,7 +57,8 @@ def avi_gateway(python, state, origin, key, *, read_only=False, approved_queries
             except OSError:
                 return None
 
-        yield upstream.wait_for(ready, "AVI grant and listener", process)
+        with patch.dict(os.environ, {"LOCAL_CLIENT_TOKEN": env["LOCAL_CLIENT_TOKEN"]}):
+            yield upstream.wait_for(ready, "AVI grant and listener", process)
     finally:
         process.terminate()
         try:

@@ -41,7 +41,10 @@ python -m uvicorn avi.main:app --host 127.0.0.1 --port 8000 --ws-max-size 16384 
 ```
 
 Check `http://127.0.0.1:8000/health` or `/docs`. No credentials are needed for
-the mock. `.env.example` names the server-side key and the Live model variable.
+the browser mock. For headless clients, configure the same randomly generated
+`LOCAL_CLIENT_TOKEN` in the gateway and SDK processes. The SDK omits Origin
+and sends its bearer to a numeric loopback AVIP endpoint. A durable run also
+requires its own scoped grant after the connection opens. `.env.example` names the server-side key and the Live model variable.
 Set these variables in the server environment. Never commit a populated `.env`.
 
 ```sh

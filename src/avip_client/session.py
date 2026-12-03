@@ -6,7 +6,10 @@ audio. It does not reconnect, and it does not start an agent run.
 
 from collections.abc import Mapping
 from inspect import signature
+from ipaddress import ip_address
 import json
+import os
+from urllib.parse import urlsplit
 
 from websockets.exceptions import ConnectionClosed
 
@@ -21,11 +24,27 @@ _RECEIVE_QUEUE = 8
 _FRAME_LIMIT = 16 * 1024
 
 
+def loopback_endpoint(url: str) -> tuple:
+    try:
+        parts = urlsplit(url)
+        host = ip_address(parts.hostname or "")
+        if (
+            parts.scheme in {"ws", "wss"} and host.is_loopback and parts.path == "/ws/avip"
+            and parts.username is None and parts.password is None and not parts.query
+            and not parts.fragment and parts.port != 0
+        ):
+            return host, parts.port or (443 if parts.scheme == "wss" else 80)
+    except (TypeError, ValueError):
+        pass
+    raise AvipError("invalid_run_result_endpoint")
+
+
 class AvipClient:
     """Headless AVIP client.
 
-    ``origin`` is sent on the WebSocket handshake. The development gateway
-    allows ``http://127.0.0.1:8000`` and ``http://localhost:8000``. Compression
+    Headless connections omit Origin. Set LOCAL_CLIENT_TOKEN in the client
+    and gateway environments for local bearer admission. Explicit origin is
+    available to browser-shaped test clients. Compression
     is off so each binary message is one raw AVIP frame.
 
     Use it as an async context manager::
@@ -48,7 +67,7 @@ class AvipClient:
         request_id: str,
         device_id: str,
         capabilities: Mapping[str, bool],
-        origin: str = "http://127.0.0.1:8000",
+        origin: str | None = None,
     ):
         self.url = url
         self.origin = origin
@@ -67,12 +86,19 @@ class AvipClient:
 
         # Before websockets 15 connections are direct and extra keywords are
         # forwarded to the event loop, which does not accept "proxy".
-        proxy_options = {"proxy": None} if "proxy" in signature(connect).parameters else {}
+        connect_options = {"proxy": None} if "proxy" in signature(connect).parameters else {}
+        if self.origin is None and (token := os.environ.get("LOCAL_CLIENT_TOKEN")):
+            host, port = loopback_endpoint(self.url)
+            # Pin the TCP destination. websockets refuses cross-origin redirects
+            # with an explicit host or port, including on the supported older SDKs.
+            connect_options.update(
+                host=str(host), port=port, additional_headers={"Authorization": f"Bearer {token}"},
+            )
         self._ws = await connect(
             self.url,
             origin=self.origin,
             compression=None,
-            **proxy_options,
+            **connect_options,
             max_size=_FRAME_LIMIT,
             max_queue=_RECEIVE_QUEUE,
             user_agent_header=None,
