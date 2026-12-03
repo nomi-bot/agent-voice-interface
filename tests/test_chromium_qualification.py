@@ -84,10 +84,17 @@ class ChromiumQualification(unittest.TestCase):
                 else:
                     self.fail("Fixture failed readiness")
                 with sync_playwright() as playwright:
+                    args = ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream",
+                            "--autoplay-policy=no-user-gesture-required", "--mute-audio"]
+                    if speech_dir := os.environ.get("AVI_TEST_SPEECH_DIR"):
+                        from scripts.generate_spoken_fixtures import verify
+
+                        bundle = Path(speech_dir).resolve()
+                        verify(bundle)
+                        args.append(f"--use-file-for-fake-audio-capture={bundle / 'command.wav'}")
                     browser = playwright.chromium.launch(
                         executable_path=os.environ["AVI_TEST_CHROMIUM"],
-                        args=["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream",
-                              "--autoplay-policy=no-user-gesture-required"],
+                        args=args,
                     )
                     try:
                         self.exercise(browser, (directory / "client.grant").read_text().strip())
@@ -107,6 +114,15 @@ class ChromiumQualification(unittest.TestCase):
         # assertion checks browser resource release independently of UI text.
         context.add_init_script("""
             window.qualificationTracks = [];
+            window.overlapBuffers = 0;
+            const start = AudioBufferSourceNode.prototype.start;
+            AudioBufferSourceNode.prototype.start = function (...args) {
+                const capturing = window.qualificationTracks.some(track => track.readyState === "live" && track.enabled);
+                if (capturing && this.buffer?.getChannelData(0).some(sample => Math.abs(sample) > 0.001)) {
+                    window.overlapBuffers++;
+                }
+                return start.apply(this, args);
+            };
             const devices = navigator.mediaDevices;
             const capture = devices.getUserMedia.bind(devices);
             devices.getUserMedia = async constraints => {
@@ -140,6 +156,7 @@ class ChromiumQualification(unittest.TestCase):
         page.locator("#voice-tasks").check()
         page.locator("#start").click()
         page.wait_for_function("Number(document.querySelector('#played').textContent) >= 8")
+        page.wait_for_function("window.overlapBuffers >= 2")
         uplink_before_stop = int(page.locator("#uplink").inner_text())
         self.assertGreaterEqual(int(page.locator("#downlink").inner_text()), 8)
         page.locator("#stop-playback").click()
