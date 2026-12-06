@@ -90,6 +90,11 @@ with `--read-only`. Authorized recovery and reads continue. Change the
 nonsecret backend scope when the Hermes origin, profile or credential epoch
 changes so existing handles stay associated with their original backend.
 
+## Local llama.cpp voice provider
+
+Set `AVI_LLAMA_REALTIME_URL` to select a local LFM3-Audio-2B server for the
+existing AVIP voice path. See [local model setup and Hermes delegation](docs/providers/llama-realtime.md).
+
 ## Gemini Live provider
 
 `GeminiLiveProvider` speaks the existing port: 16 kHz uplink, 24 kHz downlink

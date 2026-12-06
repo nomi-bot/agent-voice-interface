@@ -55,7 +55,7 @@
 <body>
   <main>
     <h1>AVI browser voice</h1>
-    <p>Microphone capture and speaker playback for the local AVIP gateway. This page uses the existing 16 kHz <code>pcm_s16le</code> frames. When the gateway is running Gemini Live, it resamples provider audio to that profile before framing it. This page does not call Gemini, does not see the API key, and does not run an agent.</p>
+    <p>Microphone capture and speaker playback for the local AVIP gateway. The gateway connects to the configured voice provider and converts its audio to 16 kHz <code>pcm_s16le</code> for playback.</p>
 
     <div id="origin" class="panel"></div>
 

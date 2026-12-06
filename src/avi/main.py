@@ -109,10 +109,8 @@ def _browser_file(name: str) -> Path:
 def development_capabilities(environ: Mapping[str, str] | None = None) -> Capabilities:
     """Return the audio features this process can honestly advertise.
 
-    Live credentials and ``AVIP_MOCK_MEDIA=1`` both advertise audio input and
-    audio output. Neither enables camera, display, or robot actions. Any
-    other environment leaves every capability false. Live wins when the key
-    and the model are both set, including when the mock flag is also set.
+    A configured voice provider and ``AVIP_MOCK_MEDIA=1`` both advertise audio
+    input and output. An explicit local endpoint takes precedence over Gemini.
     """
     return resolve_voice_mount(environ).capabilities
 

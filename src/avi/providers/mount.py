@@ -1,9 +1,7 @@
 """Choose the `/ws/avip` voice path without opening a socket.
 
-Complete Live credentials win. ``AVIP_MOCK_MEDIA=1`` is the fallback when the
-key or the model is missing, and it is also what local demos use when Live
-is intentionally not configured. A key without a single model token does not
-select a model and does not call the network.
+An explicit local llama.cpp endpoint takes precedence over Gemini Live.
+``AVIP_MOCK_MEDIA=1`` enables the PCM mirror when neither provider is configured.
 
 The result does not carry the key, the model id, or any audio.
 """
@@ -23,6 +21,8 @@ MODE_MOCK = "mock"
 MODE_NOT_CONFIGURED = "not_configured"
 
 REASON_CONFIGURED = "configured"
+REASON_INVALID_LOCAL_URL = "invalid_local_voice_url"
+_LOCAL_URL = "AVI_LLAMA_REALTIME_URL"
 REASON_MOCK_MEDIA = "mock_media"
 REASON_MODEL_UNCONFIGURED = "model_unconfigured"
 REASON_CREDENTIALS_ABSENT = "credentials_absent"
@@ -71,7 +71,15 @@ def attach_voice(
     mock ignore it.
     """
 
-    mount = resolve_voice_mount(environ)
+    source = os.environ if environ is None else environ
+    mount = resolve_voice_mount(source)
+    if mount.mode == MODE_LIVE and (local_url := source.get(_LOCAL_URL, "").strip()):
+        from avi.providers.llama_realtime import LlamaRealtimeProvider
+
+        return SessionVoice(
+            LlamaRealtimeProvider(local_url), mount.capabilities, "provider",
+            "llama-realtime", mount, _elicit(source),
+        )
     if mount.mode == MODE_LIVE:
         from avi.providers.gemini_live import GeminiLiveProvider
 
@@ -103,11 +111,17 @@ def _elicit(environ: Mapping[str, str]) -> str | None:
 def resolve_voice_mount(environ: Mapping[str, str] | None = None) -> VoiceMount:
     """Return the voice path for ``environ``, or for the process environment.
 
-    This reads ``GEMINI_API_KEY``, ``GEMINI_LIVE_MODEL``, and
+    This reads ``AVI_LLAMA_REALTIME_URL``, ``GEMINI_API_KEY``, ``GEMINI_LIVE_MODEL``, and
     ``AVIP_MOCK_MEDIA``. ``GOOGLE_API_KEY`` is ignored. Nothing is stored.
     """
 
     source = os.environ if environ is None else environ
+    if local_url := source.get(_LOCAL_URL, "").strip():
+        from avi.providers.llama_realtime import valid_realtime_url
+
+        if valid_realtime_url(local_url):
+            return VoiceMount(MODE_LIVE, REASON_CONFIGURED, _AUDIO)
+        return VoiceMount(MODE_NOT_CONFIGURED, REASON_INVALID_LOCAL_URL, _NONE)
     failure = _live_failure(source)
     if failure is None:
         return VoiceMount(MODE_LIVE, REASON_CONFIGURED, _AUDIO)
