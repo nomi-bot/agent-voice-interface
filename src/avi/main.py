@@ -4,16 +4,21 @@
 complete. Otherwise ``AVIP_MOCK_MEDIA=1`` keeps the PCM mirror. A missing
 model does not guess one. The provider key stays in the process environment.
 """
+import hmac
+import os
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, WebSocket
+from fastapi import FastAPI, HTTPException, Request, WebSocket
 from fastapi.responses import FileResponse
 
 from avi.agents.mock import MockAgentAdapter
 from avi.core.avip_session import AvipSession
 from avi.core.session import ControlSession, SessionLimits
+from avi.core.durable_controls import DurableControls
+from avi.core.durable_store import AdmissionsClosed, RunConflict
+from avi.core.voice_delegation import VoiceToolSession
 from avi.protocols.avip import Capabilities
 from avi.providers.mount import attach_voice, resolve_voice_mount
 from avi.transports.websocket import WebSocketTransport
@@ -27,7 +32,31 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="AVI development gateway", lifespan=lifespan)
 ALLOWED_ORIGINS = {"http://localhost:8000", "http://127.0.0.1:8000"}
+# Optional opt-in token for non-browser local clients (e.g. Python SDK/simulator).
+# Remains None by default so missing-Origin requests fail closed under ADR-005.
+LOCAL_CLIENT_TOKEN: str | None = os.environ.get("LOCAL_CLIENT_TOKEN")
 SESSION_LIMITS = SessionLimits()
+
+
+def _authorize_local_websocket(websocket: WebSocket) -> bool:
+    """Defense in depth for local development; this is not remote authentication.
+
+    Browser requests carry an Origin header and must match ALLOWED_ORIGINS.
+    Headless local clients without an Origin header are accepted only when an
+    explicit LOCAL_CLIENT_TOKEN is configured and matched via Bearer auth.
+    """
+    origin = websocket.headers.get("origin")
+    if origin is not None:
+        return origin in ALLOWED_ORIGINS
+    if not LOCAL_CLIENT_TOKEN:
+        return False
+    auth = websocket.headers.get("authorization", "")
+    prefix = "Bearer "
+    if not auth.startswith(prefix):
+        return False
+    return hmac.compare_digest(auth[len(prefix):], LOCAL_CLIENT_TOKEN)
+
+
 # Development demo only. Not a general file server. Names below are the only
 # files the route reads. A wheel install carries them in ``avi/_browser``.
 # A source checkout uses ``clients/browser`` when that package directory is
@@ -80,10 +109,8 @@ def _browser_file(name: str) -> Path:
 def development_capabilities(environ: Mapping[str, str] | None = None) -> Capabilities:
     """Return the audio features this process can honestly advertise.
 
-    Live credentials and ``AVIP_MOCK_MEDIA=1`` both advertise audio input and
-    audio output. Neither enables camera, display, or robot actions. Any
-    other environment leaves every capability false. Live wins when the key
-    and the model are both set, including when the mock flag is also set.
+    A configured voice provider and ``AVIP_MOCK_MEDIA=1`` both advertise audio
+    input and output. An explicit local endpoint takes precedence over Gemini.
     """
     return resolve_voice_mount(environ).capabilities
 
@@ -96,14 +123,14 @@ AVIP_CAPABILITIES = Capabilities()
 
 
 @app.get("/health")
-async def health():
+async def health(request: Request):
     """Report the voice path this process will mount. No key and no model id."""
     mount = resolve_voice_mount()
     return {
         "status": "ok",
         "voice": mount.mode,
         "voice_reason": mount.reason,
-        "agent": "mock",
+        "agent": "durable" if getattr(request.app.state, "durable_runtime", None) else "mock",
     }
 
 
@@ -136,12 +163,14 @@ async def voice_asset(asset: str):
 
 @app.websocket("/ws")
 async def session(websocket: WebSocket):
-    # Defense in depth for local development; this is not remote authentication.
-    if websocket.headers.get("origin") not in ALLOWED_ORIGINS:
+    if not _authorize_local_websocket(websocket):
         await websocket.close(code=1008)
         return
     await websocket.accept()
     agent = MockAgentAdapter()
+    runtime = getattr(websocket.app.state, "durable_runtime", None)
+    if runtime is not None:
+        agent = runtime.cutover.track(agent)
     transport = WebSocketTransport(websocket)
     app.state.active_sessions += 1
     try:
@@ -154,16 +183,28 @@ async def session(websocket: WebSocket):
 
 @app.websocket("/ws/avip")
 async def avip_session(websocket: WebSocket):
-    # Defense in depth for local development; this is not remote authentication.
-    # This path speaks only the AVIP handshake. It does not run legacy control
-    # messages and it does not create agent runs.
-    if websocket.headers.get("origin") not in ALLOWED_ORIGINS:
+    # Durable grants are scoped to a socket after local transport admission.
+    if not _authorize_local_websocket(websocket):
         await websocket.close(code=1008)
         return
     await websocket.accept()
     app.state.active_sessions += 1
     try:
         voice = attach_voice(AVIP_CAPABILITIES)
+        runtime = getattr(websocket.app.state, "durable_runtime", None)
+        controls = None
+        voice_tools_factory = None
+        if runtime is not None:
+            controls = DurableControls(runtime.runs, runtime.credentials, approve_query=runtime.approve_query)
+
+            def voice_tools_factory(session_id, connection, provider):
+                return VoiceToolSession(
+                    session_id=session_id, connection=connection, provider=provider,
+                    runs=runtime.runs, approve_query=runtime.approve_query, journal=runtime.journal,
+                    run_conflict=RunConflict, admissions_closed=AdmissionsClosed,
+                    authorize_reply=runtime.credentials.require,
+                )
+
         await AvipSession(
             WebSocketTransport(websocket),
             SESSION_LIMITS,
@@ -172,6 +213,8 @@ async def avip_session(websocket: WebSocket):
             telemetry_path=voice.telemetry_path,
             telemetry_scenario=voice.telemetry_scenario,
             elicit=voice.elicit,
+            durable_controls=controls,
+            voice_tools_factory=voice_tools_factory,
         ).run()
     finally:
         app.state.active_sessions -= 1

@@ -1,8 +1,7 @@
 """Connection-scoped AVIP session.
 
 A session id exists only while its WebSocket is open. Disconnect discards it.
-This path does not construct an agent, submit a run, or retain anything that
-a later connection could resume.
+A negotiated durable channel can access authenticated runs across connections.
 
 The connection's VoiceSession moves connecting → active when ``session.ready``
 has been sent, and active or connecting → closing → closed when the socket
@@ -24,15 +23,19 @@ import json
 import logging
 import secrets
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import replace
 from typing import NoReturn, Protocol
 
 from avi.telemetry import VoiceTelemetry
 
+from avi.core.durable_auth import AccessDenied, AuthenticatedConnection
 from avi.core.downlink import DownlinkPacer
+from avi.core.durable_controls import DurableControls
 from avi.core.events import VoiceEvent
 from avi.core.lifecycle import SessionCloseReason, VoiceSession, VoiceSessionState
 from avi.core.session import SessionLimits
+from avi.core.voice_delegation import ACK_TOOL, DELEGATE_TOOL, RESULT_TOOL, VoiceToolSession
 from avi.protocols.avip import (
     Capabilities,
     ProtocolError,
@@ -52,7 +55,7 @@ from avi.protocols.media import (
     pack_frame,
     unpack_frame,
 )
-from avi.providers.base import VoiceProvider
+from avi.providers.base import TargetedResponseCancellation, TokenUsageReporter, VoiceProvider
 from avi.transports.base import TransportDisconnected, TransportFrameError
 
 logger = logging.getLogger(__name__)
@@ -157,19 +160,32 @@ def _session_close_reason(ending: _SessionEnd | None) -> SessionCloseReason:
 class AvipSession:
     def __init__(self, transport: AvipTransport, limits: SessionLimits,
                  available: Capabilities, *,
+                 durable_controls: DurableControls | None = None,
                  clock: Callable[[], float] | None = None,
                  wall_clock: Callable[[], float] | None = None,
                  telemetry_path: str = "mock-mirror",
                  telemetry_scenario: str = "gateway",
                  provider: VoiceProvider | None = None,
                  elicit: str | None = None,
+                 voice_tools_factory: Callable[[str, AuthenticatedConnection | None, VoiceProvider], VoiceToolSession] | None = None,
                  monotonic: Callable[[], float] | None = None,
                  sleeper: Callable[[float], Awaitable[None]] | None = None):
         self.transport = transport
         self.limits = limits
-        self.available = available
+        self.available = replace(
+            available, durable_runs=durable_controls is not None, voice_path_report=True,
+            response_cancel=isinstance(provider, TargetedResponseCancellation)
+            and provider.capabilities.response_cancellation,
+            durable_run_discovery=durable_controls is not None,
+        )
+        self.durable_controls = durable_controls
+        self._control_queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=1)
+        self._active_response_id: int | None = None
         self.provider = provider
         self.elicit = elicit
+        self._voice_tools_factory = voice_tools_factory
+        self._voice_tools: VoiceToolSession | None = None
+        self._turn_index = 0
         self._monotonic = time.monotonic if monotonic is None else monotonic
         self._sleeper = asyncio.sleep if sleeper is None else sleeper
         self.session_id: str | None = None
@@ -197,10 +213,14 @@ class AvipSession:
         self._downlink_sequence = 0
         self._downlink_timestamp = 0
 
-    async def _send(self, payload: dict) -> None:
+    async def _send(
+        self, payload: dict, *, authorize: Callable[[], None] | None = None,
+    ) -> None:
         try:
             async with self._send_lock:
                 async with asyncio.timeout(self.limits.send_timeout):
+                    if authorize is not None:
+                        authorize()
                     await self.transport.send(payload)
         except TimeoutError:
             self.telemetry.note_timeout("send")
@@ -246,6 +266,8 @@ class AvipSession:
         self.delivery = MediaDelivery()
         if self._should_open_provider():
             await self._open_provider()
+        if self.negotiated.voice_path_report:
+            ready["voice_path"] = "provider" if self._provider_open else "mock-mirror"
         await self._send(ready)
         self.session_id = ready["session_id"]
         self.voice_session.activate(
@@ -348,7 +370,66 @@ class AvipSession:
                 await self._reject(
                     ProtocolError("session_already_started"), 1002, "Protocol error"
                 )
+            if (self.negotiated and self.negotiated.response_cancel and isinstance(message, dict)
+                    and message.get("type") == "response.cancel"):
+                await self._cancel_response(message)
+                continue
+            if (
+                self.negotiated and self.negotiated.durable_runs
+                and isinstance(message, dict) and isinstance(message.get("type"), str)
+                and message["type"].startswith("agent.run.")
+            ):
+                try:
+                    self._control_queue.put_nowait(message)
+                except asyncio.QueueFull:
+                    raise _SessionEnd(1013, "Control queue full") from None
+                continue
             await self._send(error_envelope(ProtocolError("unsupported_message_type", "type")))
+
+    async def _cancel_response(self, message: dict) -> None:
+        if message.get("protocol") != "avip/1":
+            await self._send(error_envelope(ProtocolError("unsupported_protocol", "protocol")))
+            return
+        if message.keys() != {"protocol", "type", "response_id"}:
+            await self._send(error_envelope(ProtocolError("invalid_message")))
+            return
+        target = message["response_id"]
+        if type(target) is not int or not 0 <= target < 2**53:
+            await self._send(error_envelope(ProtocolError("invalid_message", "response_id")))
+            return
+        if target == self._active_response_id and isinstance(self.provider, TargetedResponseCancellation):
+            async with asyncio.timeout(self.limits.operation_timeout):
+                await self.provider.cancel_response_if_current(target)
+
+    async def _response_events(self, events: AsyncIterator[VoiceEvent]) -> AsyncIterator[VoiceEvent]:
+        async for event in events:
+            if self.negotiated and self.negotiated.response_cancel:
+                if (
+                    event.kind == "audio" and type(event.response_id) is int
+                    and 0 <= event.response_id < 2**53 and event.response_id != self._active_response_id
+                ):
+                    self._active_response_id = event.response_id
+                    await self._send({"protocol": "avip/1", "type": "response.started", "response_id": event.response_id})
+                elif event.kind in {"turn_complete", "interrupted"} and self._active_response_id is not None:
+                    ended, self._active_response_id = self._active_response_id, None
+                    await self._send({"protocol": "avip/1", "type": "response.ended", "response_id": ended})
+            yield event
+
+    async def _process_controls(self, controls: DurableControls) -> None:
+        assert self.negotiated is not None
+        discovery = self.negotiated.durable_run_discovery
+        while True:
+            message = await self._control_queue.get()
+            try:
+                async for reply in controls.replies(message, discovery=discovery):
+                    if reply["type"] == "error":
+                        await self._send(reply)
+                    else:
+                        await self._send(reply, authorize=lambda: controls.authorize_delivery(message["type"]))
+            except AccessDenied:
+                # End this response sequence. Never send its remaining replay
+                # events or advance the cursor once the grant no longer applies.
+                await self._send(error_envelope(ProtocolError("access_denied")))
 
     def _should_open_provider(self) -> bool:
         negotiated = self.negotiated
@@ -370,6 +451,10 @@ class AvipSession:
             return
         try:
             async with asyncio.timeout(self.limits.operation_timeout):
+                if self._voice_tools_factory and self.negotiated.durable_runs:
+                    configure = getattr(provider, "enable_delegation_tools", None)
+                    if configure is not None:
+                        configure()
                 await provider.start()
         except TimeoutError:
             logger.warning("voice provider start timed out")
@@ -426,7 +511,7 @@ class AvipSession:
         if provider is None or pacer is None:
             return
         try:
-            await pacer.run(provider.events(), self._on_provider_control)
+            await pacer.run(self._response_events(provider.events()), self._on_provider_control)
         except asyncio.CancelledError:
             raise
         except _SessionEnd:
@@ -439,8 +524,23 @@ class AvipSession:
             raise _SessionEnd(_PROVIDER_CLOSE_CODE, _PROVIDER_CLOSE_REASON) from None
 
     async def _on_provider_control(self, event: VoiceEvent) -> None:
+        if (event.kind == "error" and isinstance(event.payload, dict)
+                and event.payload.get("code") == "tool_call_cancelled"):
+            if self._voice_tools is not None:
+                self._route_voice_tool(event)
+            return
         if event.kind == "tool_call":
-            await self._ack_tool(event.payload)
+            if (self._voice_tools is None and self._voice_tools_factory is not None
+                    and self.negotiated.durable_runs):
+                self._voice_tools = self._voice_tools_factory(
+                    self.session_id, self.durable_controls.connection, self.provider,
+                )
+            if self._voice_tools is not None:
+                if self.durable_controls.connection is not None:
+                    self._voice_tools.bind_connection(self.durable_controls.connection)
+                self._route_voice_tool(event)
+            else:
+                await self._ack_tool(event.payload)
             return
         if event.kind == "error":
             logger.warning(
@@ -449,10 +549,19 @@ class AvipSession:
             )
             raise _SessionEnd(_PROVIDER_CLOSE_CODE, _PROVIDER_CLOSE_REASON)
         if event.kind == "turn_complete":
+            self._turn_index += 1
             return
         if event.kind == "interrupted":
             return
         logger.warning("voice provider event ignored")
+
+    def _route_voice_tool(self, event: VoiceEvent) -> None:
+        # Gemini turn boundaries and playback generations are independent. These
+        # correlations are scoped to the server-generated AVIP voice session.
+        self._voice_tools.accept(
+            event, turn_id=f"turn-{self._turn_index}",
+            response_id=f"response-{self._turn_index}-{self._pacer.generation}",
+        )
 
     async def _ack_tool(self, payload: object) -> None:
         if not isinstance(payload, dict):
@@ -464,7 +573,14 @@ class AvipSession:
         if provider is None:
             raise _SessionEnd(_PROVIDER_CLOSE_CODE, _PROVIDER_CLOSE_REASON)
         try:
-            await provider.tool_result(call_id, {"output": {}})
+            name = payload.get("name")
+            if name == ACK_TOOL:
+                reply = {"output": {}}
+            elif name in (DELEGATE_TOOL, RESULT_TOOL):
+                reply = {"error": {"code": "access_denied"}}
+            else:
+                reply = {"error": {"code": "unknown_tool"}}
+            await provider.tool_result(call_id, reply)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -501,11 +617,21 @@ class AvipSession:
         provider_task = self._provider_task
         if provider_task is not None:
             watched.add(provider_task)
-        done, _pending = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
-        ending = _ending_from(done, provider_task)
-        for task in watched:
-            if not task.done():
-                task.cancel()
+        control_task = None
+        if self.negotiated and self.negotiated.durable_runs and self.durable_controls:
+            control_task = asyncio.create_task(
+                self._process_controls(self.durable_controls), name="avip-durable-controls",
+            )
+            watched.add(control_task)
+        try:
+            done, _pending = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
+            ending = _ending_from(done, provider_task)
+        finally:
+            for task in watched:
+                if not task.done():
+                    task.cancel()
+            if control_task is not None:
+                await asyncio.gather(control_task, return_exceptions=True)
         for task in watched:
             try:
                 await task
@@ -525,6 +651,11 @@ class AvipSession:
     async def _stop_voice(self) -> None:
         """Cancel the bridge and close the provider, then the mock sink."""
 
+        if self._voice_tools is not None:
+            try:
+                await self._voice_tools.detach()
+            except Exception:
+                logger.warning("voice tool journal could not record socket closure")
         task = self._provider_task
         self._provider_task = None
         if task is not None and not task.done():
@@ -576,6 +707,14 @@ class AvipSession:
             self.telemetry.note_sink(sink.high_water, sink.consumed)
         if self.session_id is not None:
             self.telemetry.set_session_id(self.session_id)
+        if isinstance(self.provider, TokenUsageReporter):
+            usage = self.provider.latest_token_usage()
+            if usage is not None:
+                self.telemetry.note_cost({
+                    "provider": usage.provider,
+                    "inputTokens": usage.input_tokens,
+                    "outputTokens": usage.output_tokens,
+                }, latest_provider_usage=True)
         self.telemetry_report = self.telemetry.report()
         logger.info(
             "voice_telemetry %s",

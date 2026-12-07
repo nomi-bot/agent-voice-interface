@@ -5,24 +5,46 @@ audio. It does not reconnect, and it does not start an agent run.
 """
 
 from collections.abc import Mapping
+from inspect import signature
+from ipaddress import ip_address
+import json
+import os
+from urllib.parse import urlsplit
 
 from websockets.exceptions import ConnectionClosed
 
 from avip_client.errors import AvipError
 from avip_client.framing import UplinkClock, unpack_frame
-from avip_client.messages import parse_server_text, session_start
+from avip_client.messages import PROTOCOL, parse_server_text, session_start
 
 # Unread messages held by the library before it pauses the socket. This is
 # transport backpressure, not an application reject. The browser client uses
 # the same depth and then fails the session.
 _RECEIVE_QUEUE = 8
+_FRAME_LIMIT = 16 * 1024
+
+
+def loopback_endpoint(url: str) -> tuple:
+    try:
+        parts = urlsplit(url)
+        host = ip_address(parts.hostname or "")
+        if (
+            parts.scheme in {"ws", "wss"} and host.is_loopback and parts.path == "/ws/avip"
+            and parts.username is None and parts.password is None and not parts.query
+            and not parts.fragment and parts.port != 0
+        ):
+            return host, parts.port or (443 if parts.scheme == "wss" else 80)
+    except (TypeError, ValueError):
+        pass
+    raise AvipError("invalid_run_result_endpoint")
 
 
 class AvipClient:
     """Headless AVIP client.
 
-    ``origin`` is sent on the WebSocket handshake. The development gateway
-    allows ``http://127.0.0.1:8000`` and ``http://localhost:8000``. Compression
+    With origin=None, set LOCAL_CLIENT_TOKEN in the client and gateway
+    environments for local bearer admission. The default Origin supports
+    the existing loopback gateway connection. Compression
     is off so each binary message is one raw AVIP frame.
 
     Use it as an async context manager::
@@ -45,7 +67,7 @@ class AvipClient:
         request_id: str,
         device_id: str,
         capabilities: Mapping[str, bool],
-        origin: str = "http://127.0.0.1:8000",
+        origin: str | None = "http://127.0.0.1:8000",
     ):
         self.url = url
         self.origin = origin
@@ -62,12 +84,22 @@ class AvipClient:
     async def __aenter__(self):
         from websockets.asyncio.client import connect
 
+        # Before websockets 15 connections are direct and extra keywords are
+        # forwarded to the event loop, which does not accept "proxy".
+        connect_options = {"proxy": None} if "proxy" in signature(connect).parameters else {}
+        if self.origin is None and (token := os.environ.get("LOCAL_CLIENT_TOKEN")):
+            host, port = loopback_endpoint(self.url)
+            # Pin the TCP destination. websockets refuses cross-origin redirects
+            # with an explicit host or port, including on the supported older SDKs.
+            connect_options.update(
+                host=str(host), port=port, additional_headers={"Authorization": f"Bearer {token}"},
+            )
         self._ws = await connect(
             self.url,
             origin=self.origin,
             compression=None,
-            proxy=None,
-            max_size=16 * 1024,
+            **connect_options,
+            max_size=_FRAME_LIMIT,
             max_queue=_RECEIVE_QUEUE,
             user_agent_header=None,
         )
@@ -85,6 +117,13 @@ class AvipClient:
         """True after the socket has ended. The client does not reconnect."""
         return self._closed
 
+    @property
+    def remote_address(self) -> tuple | None:
+        """Return the connected transport peer address."""
+
+        self._require_open()
+        return self._ws.remote_address
+
     async def start(self) -> dict:
         """Send ``session.start`` and return the ``session.ready`` object."""
         if self._started:
@@ -100,6 +139,30 @@ class AvipClient:
             raise AvipError("invalid_message", "type")
         self._started = True
         return message
+
+    async def send_control(self, message: dict) -> None:
+        """Send one AVIP v1 object after the handshake."""
+
+        self._require_open()
+        if (
+            not self._started
+            or type(message) is not dict
+            or message.get("protocol") != PROTOCOL
+            or type(message.get("type")) is not str
+        ):
+            raise AvipError("invalid_message")
+        try:
+            raw = json.dumps(message, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+            length = len(raw.encode("utf-8"))
+        except (TypeError, ValueError, RecursionError):
+            raise AvipError("invalid_message") from None
+        if length > _FRAME_LIMIT:
+            raise AvipError("frame_too_large")
+        try:
+            await self._ws.send(raw)
+        except ConnectionClosed:
+            self._closed = True
+            raise
 
     async def send_uplink(self, payload: bytes) -> None:
         """Send one uplink frame.
