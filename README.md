@@ -16,12 +16,10 @@ The current implementation supplies a Python 3.12+ FastAPI gateway, four adapter
 an asynchronous mock agent, a JSON WebSocket control protocol, tests and CI.
 The original Apache-2.0 LICENSE is preserved.
 
-**The gateway mounts Gemini Live on `/ws/avip` when credentials are set. There is still no Hermes integration.**
-`GeminiLiveProvider` implements the `VoiceProvider` port
-([provider record](docs/providers/gemini-live.md)). A browser page can capture
-a microphone and play 16 kHz downlink: the mock PCM mirror, or Live audio
-after the gateway resamples it. No full-duplex latency or macOS runtime claim
-has been validated against Gemini in this tree.
+The gateway mounts local LFM3 or Gemini Live on `/ws/avip` when configured.
+The browser captures microphone audio and plays 16 kHz downlink PCM. The local
+Hermes launcher enables authenticated, read-only task delegation and retained
+results for the LFM3 provider.
 The default install has no Google SDK. The optional `gemini-live` extra pins
 `google-genai==2.34.0` for the adapter and the compatibility smoke in
 [ADR-011](docs/adr/011-gemini-live-compatibility.md). Both read `GEMINI_API_KEY`
@@ -31,18 +29,16 @@ M0 is in progress. The gateway validates the AVIP v1 session handshake and serve
 it on `/ws/avip`, together with binary media frames once audio input is
 negotiated. A ready session lasts only as long as that socket; when the socket
 closes, the session id and its media queue are gone. The development gateway
-advertises no audio, camera, display, or robot capability unless Live
-credentials are set or `AVIP_MOCK_MEDIA=1`. Live is real duplex. The mock flag
-is the PCM mirror, and only when Live is not configured. `/ws`
+advertises audio when a provider or `AVIP_MOCK_MEDIA=1` is configured.
+The mock option mirrors PCM. `/ws`
 still uses the legacy control protocol below. The headless SDK (`avip_client`)
 and the browser adapter (`clients/browser/avip-client.js`) both speak `/ws/avip`.
 `clients/browser/voice.js` captures microphone audio into that same uplink frame
 and plays downlink PCM. A mock sink drains
 accepted uplink frames on that socket. It is not a voice provider.
 VoiceSession, VoiceResponse and AgentRun transitions are implemented in core.
-`/ws/avip` records connecting, active and closed for that socket and still
-does not drive reconnect, voice responses or agent runs. The remaining control
-messages are still ahead, so M0 is not complete.
+`/ws/avip` tracks each voice session. The optional durable runs extension
+preserves Hermes task state across voice connections.
 
 ## Local development (macOS / Mac Mini)
 
@@ -64,6 +60,48 @@ This skeleton does not load environment files. Never commit a populated `.env`.
 ```sh
 python -m unittest discover -s tests -v
 ```
+
+## Run the local Hermes gateway
+
+Use a dedicated Hermes API server at a numeric loopback origin. The example
+assumes port 8642, a configured model, `platform_toolsets.api_server: []`, and
+a dedicated API bearer. Set `HERMES_API_KEY` to the same value as Hermes'
+`API_SERVER_KEY` in the AVI server environment. The adapter is qualified against [Hermes Agent revision 0f602c5](https://github.com/NousResearch/hermes-agent/tree/0f602c5f6f18615632535251d62a2db74ce93b69). Stop the plain gateway before starting this launcher.
+
+```sh
+python -m pip install -e '.[hermes]'
+python -m avi.local_gateway --state-dir ~/.avi-local --owner demo \
+  --hermes-origin http://127.0.0.1:8642 --backend-scope local-demo-v1 \
+  --allow-query 'Summarize the greeting.'
+```
+
+The launcher binds port 8000 and creates a private state directory. On
+`http://127.0.0.1:8000/voice`, expand **Local agent tasks**. Paste the value
+from `~/.avi-local/client.grant` into **Local grant**. **Find my runs** lists
+up to 16 recent IDs. Choose one, paste the grant again and use **Read result**
+or **Replay updates**. These operations work without a microphone or Gemini.
+An empty list is expected before the first task.
+
+For voice delegation, configure the [local LFM3 provider]
+(docs/providers/llama-realtime.md) before starting the launcher. Paste
+the grant, select **Enable agent tasks on my next voice session**, then start
+the microphone. The example authorizes exactly `Summarize the greeting.`
+including capitalization and punctuation. The tool argument must match that
+string. Each additional approved query requires its own `--allow-query`.
+
+The grant expires after 900 seconds by default. Set `--grant-seconds` to a
+positive lifetime at startup. To rotate, stop the launcher and restart with
+the same state directory, owner and backend scope. Paste the newly issued
+grant for subsequent connections. To suspend submissions and user-requested
+cancellation, restart with the same settings and replace `--allow-query …`
+with `--read-only`. Authorized recovery and reads continue. Change the
+nonsecret backend scope when the Hermes origin, profile or credential epoch
+changes so existing handles stay associated with their original backend.
+
+## Local llama.cpp voice provider
+
+Set `AVI_LLAMA_REALTIME_URL` to select a local LFM3-Audio-2B server for the
+existing AVIP voice path. See [local model setup and Hermes delegation](docs/providers/llama-realtime.md).
 
 ## Gemini Live provider
 
@@ -276,7 +314,7 @@ controls. Treat voice transcripts and tool arguments as untrusted input.
 
 Level-2 component overview from accepted ADRs (clients → AVIP media/control/events → Transport → Gateway core → VoiceProvider/AgentAdapter → Gemini Live / Hermes). ROS 2 bridge is client-side; v0.1 mock actions only.
 
-The drawing is the accepted direction beside the initialization skeleton. It does not mean Gemini Live, Hermes, or durable runs are implemented. `/ws/avip` serves the handshake and the M0 PCM mirror; it does not speak to a voice provider. The same map is in the [interactive overview](docs/architecture/avi-l2-architecture.html); [avi-l2-candidate.json](docs/architecture/avi-l2-candidate.json) is the source used to generate it.
+The drawing describes the target architecture. The local voice provider and durable Hermes gateway are opt-in. The same map is in the [interactive overview](docs/architecture/avi-l2-architecture.html); [avi-l2-candidate.json](docs/architecture/avi-l2-candidate.json) is the source used to generate it.
 
 ## Documentation map
 
