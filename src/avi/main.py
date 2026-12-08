@@ -11,13 +11,15 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 from avi.agents.mock import MockAgentAdapter
 from avi.core.avip_session import AvipSession
 from avi.core.session import ControlSession, SessionLimits
+from avi.core.durable_auth import AccessDenied
 from avi.core.durable_controls import DurableControls
 from avi.core.durable_store import AdmissionsClosed, RunConflict
+from avi.core.lifecycle import VoiceSessionState
 from avi.core.voice_delegation import VoiceToolSession
 from avi.protocols.avip import Capabilities
 from avi.providers.mount import attach_voice, resolve_voice_mount
@@ -27,6 +29,7 @@ from avi.transports.websocket import WebSocketTransport
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.active_sessions = 0
+    app.state.avip_sessions = set()
     yield
 
 
@@ -61,22 +64,19 @@ def _authorize_local_websocket(websocket: WebSocket) -> bool:
 # files the route reads. A wheel install carries them in ``avi/_browser``.
 # A source checkout uses ``clients/browser`` when that package directory is
 # absent. The packaged directory wins when both are complete.
-_VOICE_FILES = (
-    "voice.html",
-    "avip-client.js",
-    "pcm.js",
-    "voice.js",
-    "telemetry.js",
-    "capture-worklet.js",
-)
 _VOICE_ASSETS = {
+    "workspace.css": "text/css",
+    "workspace.js": "text/javascript",
+    "run-panel.js": "text/javascript",
     "avip-client.js": "text/javascript",
     "pcm.js": "text/javascript",
     "voice.js": "text/javascript",
     "telemetry.js": "text/javascript",
     "capture-worklet.js": "text/javascript",
 }
+_VOICE_FILES = ("voice.html", *_VOICE_ASSETS)
 _VOICE_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+_DEVICE_CAPABILITIES = ("audio_input", "audio_output", "camera", "display", "robot_actions")
 
 
 def _directory_has_voice_files(directory: Path) -> bool:
@@ -126,27 +126,91 @@ AVIP_CAPABILITIES = Capabilities()
 async def health(request: Request):
     """Report the voice path this process will mount. No key and no model id."""
     mount = resolve_voice_mount()
+    details = {}
+    if getattr(request.app.state, "pairing", None):
+        details.update(trusted_text=True, agent_label="Hermes")
+        if mount.mode == "live" and not os.getenv("AVI_LLAMA_REALTIME_URL", "").strip():
+            details["provider"] = "Google Gemini Live"
+            version = os.getenv("GEMINI_LIVE_MODEL", "").split("-")
+            if len(version) == 3 and version[0] == "gemini" and version[2] == "live" and version[1].isdigit():
+                details["provider"] = f"Google Gemini {version[1]} Live"
     return {
         "status": "ok",
         "voice": mount.mode,
         "voice_reason": mount.reason,
         "agent": "durable" if getattr(request.app.state, "durable_runtime", None) else "mock",
+        **details,
     }
 
 
-@app.get("/voice")
-async def voice_demo():
-    """Serve the local microphone and speaker page.
+def _pairing(request: Request):
+    pairing = getattr(request.app.state, "pairing", None)
+    if (not pairing or request.headers.get("host") != "127.0.0.1:8000"
+            or request.headers.get("origin") != "http://127.0.0.1:8000"
+            or request.headers.get("sec-fetch-site", "same-origin") != "same-origin"):
+        raise HTTPException(403)
+    return pairing, request.headers.get("x-avi-pair", "")
 
-    The page is a development client for ``/ws/avip``. It does not hold a
-    provider key. Live audio is negotiated when the process is configured;
-    ``AVIP_MOCK_MEDIA=1`` negotiates the PCM mirror when Live is not.
-    """
+
+@app.post("/voice/pair")
+async def pair_browser(request: Request):
+    pairing, code = _pairing(request)
+    try:
+        token = pairing.redeem(code)
+    except AccessDenied:
+        raise HTTPException(403) from None
+    return JSONResponse({"token": token, "expires_in": pairing.lifetime}, headers=_VOICE_HEADERS)
+
+
+@app.post("/voice/unpair")
+async def unpair_browser(request: Request):
+    pairing, token = _pairing(request)
+    try:
+        if not pairing.credentials.trusted_text(pairing.credentials.authenticate(token)):
+            raise AccessDenied()
+        pairing.credentials.revoke(token)
+    except AccessDenied:
+        raise HTTPException(403) from None
+    return Response(status_code=204)
+
+
+@app.get("/voice")
+async def voice_workspace():
+    """Serve the local AVIP workspace without provider credentials."""
     return FileResponse(
         _browser_file("voice.html"),
         media_type="text/html; charset=utf-8",
         headers=_VOICE_HEADERS,
     )
+
+
+@app.get("/voice/devices")
+async def voice_devices(request: Request):
+    """Report negotiated device capabilities on this gateway process."""
+    host_origin = f"http://{request.headers.get('host', '')}"
+    if (host_origin not in ALLOWED_ORIGINS
+            or request.headers.get("origin", host_origin) != host_origin
+            or request.headers.get("sec-fetch-site") == "cross-site"):
+        raise HTTPException(status_code=403)
+
+    devices = []
+    for session in getattr(request.app.state, "avip_sessions", ()):
+        if session.voice_session.state is not VoiceSessionState.ACTIVE:
+            continue
+        requested = session.requested_capabilities
+        negotiated = session.negotiated
+        device_id = session.voice_session.device_id
+        # A task-only lookup socket does not represent a connected device.
+        if device_id is None or negotiated is None or requested is None:
+            continue
+        if requested.durable_runs and not any(getattr(requested, name) for name in _DEVICE_CAPABILITIES):
+            continue
+        devices.append({
+            "device_id": device_id,
+            "capabilities": {name: getattr(negotiated, name) for name in _DEVICE_CAPABILITIES},
+        })
+    devices.sort(key=lambda device: device["device_id"])
+    return JSONResponse({"devices": devices}, headers=_VOICE_HEADERS)
 
 
 @app.get("/voice/{asset}")
@@ -197,15 +261,19 @@ async def avip_session(websocket: WebSocket):
         if runtime is not None:
             controls = DurableControls(runtime.runs, runtime.credentials, approve_query=runtime.approve_query)
 
+            approve_voice = (runtime.approve_voice if getattr(websocket.app.state, "pairing", None)
+                             else runtime.approve_query)
+
             def voice_tools_factory(session_id, connection, provider):
                 return VoiceToolSession(
                     session_id=session_id, connection=connection, provider=provider,
-                    runs=runtime.runs, approve_query=runtime.approve_query, journal=runtime.journal,
+                    runs=runtime.runs, approve_query=approve_voice, journal=runtime.journal,
                     run_conflict=RunConflict, admissions_closed=AdmissionsClosed,
                     authorize_reply=runtime.credentials.require,
+                    result_wait_seconds=getattr(provider, "result_wait_seconds", 0),
                 )
 
-        await AvipSession(
+        session = AvipSession(
             WebSocketTransport(websocket),
             SESSION_LIMITS,
             voice.capabilities,
@@ -213,8 +281,17 @@ async def avip_session(websocket: WebSocket):
             telemetry_path=voice.telemetry_path,
             telemetry_scenario=voice.telemetry_scenario,
             elicit=voice.elicit,
+            downlink_backlog_bytes=voice.downlink_backlog_bytes,
             durable_controls=controls,
             voice_tools_factory=voice_tools_factory,
-        ).run()
+        )
+        sessions = getattr(websocket.app.state, "avip_sessions", None)
+        if sessions is not None:
+            sessions.add(session)
+        try:
+            await session.run()
+        finally:
+            if sessions is not None:
+                sessions.discard(session)
     finally:
         app.state.active_sessions -= 1

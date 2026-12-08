@@ -12,7 +12,9 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+from avi.core.downlink import MAX_BACKLOG_BYTES
 from avi.protocols.avip import Capabilities
+from avi.protocols.media import SAMPLE_RATE_HZ, SAMPLE_WIDTH_BYTES
 from avi.providers.gemini_live_spike import ModelUnconfigured, SmokeStatus, plan_smoke
 
 
@@ -23,6 +25,7 @@ MODE_NOT_CONFIGURED = "not_configured"
 REASON_CONFIGURED = "configured"
 REASON_INVALID_LOCAL_URL = "invalid_local_voice_url"
 _LOCAL_URL = "AVI_LLAMA_REALTIME_URL"
+_LLAMA_DOWNLINK_BACKLOG_BYTES = 12 * SAMPLE_RATE_HZ * SAMPLE_WIDTH_BYTES
 REASON_MOCK_MEDIA = "mock_media"
 REASON_MODEL_UNCONFIGURED = "model_unconfigured"
 REASON_CREDENTIALS_ABSENT = "credentials_absent"
@@ -59,6 +62,7 @@ class SessionVoice:
     telemetry_scenario: str
     mount: VoiceMount
     elicit: str | None = None
+    downlink_backlog_bytes: int = MAX_BACKLOG_BYTES
 
 
 def attach_voice(
@@ -79,6 +83,7 @@ def attach_voice(
         return SessionVoice(
             LlamaRealtimeProvider(local_url), mount.capabilities, "provider",
             "llama-realtime", mount, _elicit(source),
+            downlink_backlog_bytes=_LLAMA_DOWNLINK_BACKLOG_BYTES,
         )
     if mount.mode == MODE_LIVE:
         from avi.providers.gemini_live import GeminiLiveProvider

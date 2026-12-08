@@ -654,6 +654,22 @@ class ProviderContractTests(unittest.IsolatedAsyncioTestCase):
         await provider.close()
         self.assertIsNone(await anext(consumer, None))
 
+    async def test_delegation_only_on_negotiated_sessions(self):
+        provider = _provider(FakeSession())
+        provider.enable_delegation_tools()
+        config = provider.connect_config()
+        self.assertEqual([d.name for d in config.tools[0].function_declarations],
+                         ["avi_delegate_read_only", "avi_read_run_result"])
+        self.assertEqual([d.parameters.required for d in config.tools[0].function_declarations],
+                         [["query"], ["run_id"]])
+        self.assertEqual(provider.tool_behavior, "BLOCKING")
+        await provider.start()
+        self.addAsyncCleanup(provider.close)
+        with self.assertRaises(RuntimeError):
+            provider.enable_delegation_tools()
+        plain = _provider(FakeSession()).connect_config()
+        self.assertEqual([d.name for d in plain.tools[0].function_declarations], ["avi_ack"])
+
     def test_live_config_sets_behavior_and_leaves_resumption_unset(self):
         from google.genai import types
 
@@ -685,6 +701,9 @@ class ProviderContractTests(unittest.IsolatedAsyncioTestCase):
 
         names = (
             "voice.html",
+            "workspace.css",
+            "workspace.js",
+            "run-panel.js",
             "avip-client.js",
             "pcm.js",
             "voice.js",
@@ -748,6 +767,9 @@ class BrowserAssetPackagingTests(unittest.TestCase):
                 names = set(archive.namelist())
             for asset in (
                 "voice.html",
+                "workspace.css",
+                "workspace.js",
+                "run-panel.js",
                 "avip-client.js",
                 "pcm.js",
                 "voice.js",
@@ -826,6 +848,9 @@ class BrowserAssetPackagingTests(unittest.TestCase):
                 _wait_http(port, process)
                 paths = (
                     "/voice",
+                    "/voice/workspace.css",
+                    "/voice/workspace.js",
+                    "/voice/run-panel.js",
                     "/voice/voice.js",
                     "/voice/pcm.js",
                     "/voice/avip-client.js",
@@ -842,7 +867,10 @@ class BrowserAssetPackagingTests(unittest.TestCase):
                         self.assertTrue(bodies[path], path)
                 self.assertIn(b"./telemetry.js", bodies["/voice/voice.js"])
                 self.assertIn(b"VoiceTelemetry", bodies["/voice/telemetry.js"])
-                self.assertIn(b"/voice/voice.js", bodies["/voice"])
+                self.assertIn(b"/voice/workspace.js", bodies["/voice"])
+                self.assertIn(b"/voice/workspace.css", bodies["/voice"])
+                self.assertIn(b"./voice.js", bodies["/voice/workspace.js"])
+                self.assertIn(b"./run-panel.js", bodies["/voice/workspace.js"])
             finally:
                 if process.poll() is None:
                     process.terminate()

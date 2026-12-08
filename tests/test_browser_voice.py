@@ -9,10 +9,12 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 import httpx
 
 from avi.main import app
+from test_avip_websocket import connection, reply, send
 
 
 ROOT = Path(__file__).parents[1]
@@ -38,6 +40,8 @@ class BrowserVoiceChecks(unittest.TestCase):
         self.assertTrue(report["ok"])
         names = [item["name"] for item in report["checks"]]
         self.assertIn("stop-playback-is-local", names)
+        self.assertIn("microphone-mute-sends-silence-and-can-be-reversed", names)
+        self.assertIn("speaker-can-resume-without-replaying-muted-audio", names)
         self.assertIn("permission-denied-opens-no-socket", names)
         self.assertIn("track-ended-stops-capture-and-leaves-the-session-open", names)
         self.assertIn("avip-disconnect-releases-the-microphone-and-speaker", names)
@@ -46,9 +50,11 @@ class BrowserVoiceChecks(unittest.TestCase):
     def test_voice_client_has_no_agent_runtime(self):
         voice = (BROWSER / "voice.js").read_text()
         page = (BROWSER / "voice.html").read_text()
+        workspace = (BROWSER / "workspace.js").read_text()
         self.assertNotIn("hermes", voice.lower())
         self.assertNotIn("hermes", page.lower())
-        self.assertIn("robot_actions: false", page)
+        self.assertNotIn("hermes", workspace.lower())
+        self.assertIn("robot_actions: false", workspace)
         self.assertIn("stopPlayback", voice)
         self.assertNotIn("playback.stop", voice)
 
@@ -71,16 +77,63 @@ class VoicePageTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("AVIP_MOCK_MEDIA=1", page.text)
             self.assertIn("Session clock", page.text)
             self.assertIn("telemetry-report", page.text)
-            self.assertIn("/voice/voice.js", page.text)
-            self.assertIn("/voice/avip-client.js", page.text)
+            self.assertIn('src="/voice/workspace.js"', page.text)
+            self.assertIn('href="/voice/workspace.css"', page.text)
             self.assertIn(b"/voice/capture-worklet.js", (BROWSER / "voice.js").read_bytes())
-            for name in ("voice.js", "pcm.js", "avip-client.js", "capture-worklet.js", "telemetry.js"):
+            for name in ("workspace.js", "workspace.css", "run-panel.js", "voice.js",
+                         "pcm.js", "avip-client.js", "capture-worklet.js", "telemetry.js"):
                 asset = await client.get(f"/voice/{name}")
                 self.assertEqual(asset.status_code, 200, name)
                 self.assertEqual(asset.content, (BROWSER / name).read_bytes(), name)
+                self.assertEqual(asset.headers["x-content-type-options"], "nosniff")
+                self.assertIn("text/css" if name.endswith(".css") else "text/javascript",
+                              asset.headers["content-type"])
             self.assertEqual((await client.get("/voice/voice.html")).status_code, 404)
             self.assertEqual((await client.get("/voice/nope.js")).status_code, 404)
             self.assertEqual((await client.get("/voice/%2e%2e%2fvoice.js")).status_code, 404)
+
+    async def test_device_view_reports_only_ready_device_connections_until_disconnect(self):
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                              base_url="http://127.0.0.1:8000") as http,
+        ):
+            with patch.dict(os.environ, {
+                "AVI_LLAMA_REALTIME_URL": "", "GEMINI_API_KEY": "", "AVIP_MOCK_MEDIA": "1",
+            }):
+                async with (
+                    connection() as (robot_in, robot_out),
+                    connection() as (device_in, device_out),
+                    connection() as (run_in, run_out),
+                ):
+                    self.assertEqual((await http.get("/voice/devices")).json(), {"devices": []})
+                    for incoming, outgoing, device_id, capabilities in (
+                        (robot_in, robot_out, "bench-robot", {"audio_input": True, "robot_actions": True}),
+                        (device_in, device_out, "sensor-bridge", {}),
+                        (run_in, run_out, "run-lookup", {"durable_runs": True}),
+                    ):
+                        await outgoing.get()  # websocket.accept
+                        await send(incoming, {"protocol": "avip/1", "type": "session.start",
+                                              "request_id": "test-devices", "session_id": None,
+                                              "device_id": device_id, "capabilities": capabilities})
+                        self.assertEqual((await reply(outgoing))["type"], "session.ready")
+                    response = await http.get("/voice/devices")
+                    self.assertEqual(response.headers["cache-control"], "no-store")
+                    inactive_caps = {"audio_input": False, "audio_output": False, "camera": False,
+                                     "display": False, "robot_actions": False}
+                    self.assertEqual(response.json(), {"devices": [
+                        {"device_id": "bench-robot", "capabilities": {**inactive_caps, "audio_input": True}},
+                        {"device_id": "sensor-bridge", "capabilities": inactive_caps},
+                    ]})
+                self.assertEqual((await http.get("/voice/devices")).json(), {"devices": []})
+
+    async def test_device_view_requires_a_loopback_host_and_rejects_a_cross_origin_request(self):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url="http://127.0.0.1:8000") as http:
+            for headers in ({"Host": "rebound.test:8000"}, {"Origin": "http://rebound.test:8000"},
+                            {"Sec-Fetch-Site": "cross-site"}):
+                with self.subTest(headers=headers):
+                    self.assertEqual((await http.get("/voice/devices", headers=headers)).status_code, 403)
 
     async def test_synthetic_mic_round_trip_against_mock_media(self):
         port = _free_port()

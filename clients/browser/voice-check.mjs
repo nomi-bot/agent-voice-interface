@@ -30,6 +30,7 @@ function pageLocation(origin) {
 function makeTrack() {
   return {
     readyState: "live",
+    enabled: true,
     stopped: false,
     _ended: null,
     addEventListener(type, fn) {
@@ -474,6 +475,47 @@ await check("stop-playback-is-local", async () => {
   }
 });
 
+await check("microphone-mute-sends-silence-and-can-be-reversed", async () => {
+  const ctx = boot();
+  try {
+    await ctx.start;
+    const [track] = ctx.media.created;
+    const sound = new Float32Array(320).fill(0.5);
+    ctx.audio.samples(sound, 16000);
+    ctx.voice.setMicrophoneMuted(true);
+    assert.equal(track.enabled, false);
+    ctx.audio.samples(sound, 16000);
+    ctx.voice.setMicrophoneMuted(false);
+    assert.equal(track.enabled, true);
+    ctx.audio.samples(sound, 16000);
+    const frames = ctx.client.writes.map((frame) => unpackFrame(frame));
+    assert.deepEqual(frames.map((frame) => frame.sequence), [0, 1, 2]);
+    assert.deepEqual(frames[1].payload, SILENCE);
+    assert.deepEqual(frames[0].payload, floatToS16le(sound));
+    assert.deepEqual(frames[2].payload, frames[0].payload);
+  } finally {
+    await ctx.voice.stop();
+  }
+});
+
+await check("speaker-can-resume-without-replaying-muted-audio", async () => {
+  const ctx = boot();
+  try {
+    await ctx.start;
+    ctx.voice.stopPlayback();
+    pushDownlink(ctx.client, floatToS16le(new Float32Array(320).fill(0.25)));
+    await flush();
+    assert.equal(ctx.audio.played.length, 0);
+    ctx.voice.resumePlayback();
+    pushDownlink(ctx.client, SILENCE);
+    await flush();
+    assert.deepEqual(ctx.audio.played, [SILENCE]);
+    assert.deepEqual(ctx.client.writes, []);
+  } finally {
+    await ctx.voice.stop();
+  }
+});
+
 await check("stop-playback-before-audio-does-not-start-the-speaker", async () => {
   const ctx = boot();
   try {
@@ -649,6 +691,24 @@ await check("queue-full-stays-open-and-later-audio-still-plays", async () => {
     assert.equal(ctx.audio.played.length, 1);
     assert.equal(ctx.voice.metrics["playback-start"], 25);
     assert.equal(ctx.client.state, "open");
+  } finally {
+    await ctx.voice.stop();
+  }
+});
+
+await check("downlink-overflow-reports-truncated-playback-and-keeps-the-session-open", async () => {
+  const ctx = boot();
+  try {
+    await ctx.start;
+    ctx.client._push(JSON.stringify({
+      protocol: "avip/1",
+      type: "response.audio_truncated",
+    }));
+    pushDownlink(ctx.client);
+    await flush();
+    assert.ok(names(ctx.statuses).includes("playback-overflow"));
+    assert.equal(ctx.client.state, "open");
+    assert.equal(ctx.voice.stats.playbackFrames, 1);
   } finally {
     await ctx.voice.stop();
   }
@@ -949,15 +1009,68 @@ await check("telemetry-report-uses-the-session-clock", async () => {
   }
 });
 
-await check("capture-worklet-registers-the-avip-processor", async () => {
-  let registered = null;
-  globalThis.AudioWorkletProcessor = class {};
-  globalThis.registerProcessor = (name) => {
-    registered = name;
-  };
+function captureProcessor(rate, playbackReference) {
+  const messages = [];
+  let registration;
   const source = readFileSync(new URL("./capture-worklet.js", import.meta.url), "utf8");
-  new Function(source)();
-  assert.equal(registered, "avip-capture");
+  class TestWorklet {
+    port = {postMessage: (pcm) => messages.push(pcm.slice())};
+  }
+  new Function("AudioWorkletProcessor", "registerProcessor", "sampleRate", source)(
+    TestWorklet, (name, Processor) => { registration = {name, Processor}; }, rate,
+  );
+  assert.equal(registration.name, "avip-capture");
+  return {processor: new registration.Processor({processorOptions: {playbackReference}}), messages};
+}
+
+function filteredCapture(rate, microphone, playback) {
+  const {processor, messages} = captureProcessor(rate, true);
+  for (let start = 0; start < microphone.length; start += 128) {
+    processor.process([
+      [microphone.subarray(start, start + 128)],
+      playback ? [playback.subarray(start, start + 128)] : [],
+    ]);
+  }
+  return Float32Array.from(messages.flatMap((chunk) => Array.from(chunk)));
+}
+
+function bandLimitedSignal(length, scale, seed) {
+  const samples = new Float32Array(length);
+  let value = 0;
+  for (let i = 0; i < length; i += 1) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    value = value * 0.86 + (seed / 2 ** 32 - 0.5) * scale;
+    samples[i] = value;
+  }
+  return samples;
+}
+
+await check("worklet-removes-playback-echo-and-retains-speech-during-playback", async () => {
+  for (const rate of [16000, 48000]) {
+    const length = rate / 2;
+    const delay = Math.round(rate * 0.083) + 1;
+    const playback = bandLimitedSignal(length, 0.54, 91);
+    playback.fill(0, Math.round(rate * 0.30));
+    const speech = bandLimitedSignal(length, 0.035, 118);
+    const echo = playback.map((_, i) => 0.18 * (playback[i - delay] ?? 0));
+    const quiet = filteredCapture(rate, speech, null);
+    assert.deepEqual(quiet, speech);
+    assert.deepEqual(filteredCapture(rate, speech, playback), speech);
+    for (const [microphone, expected] of [[echo, null], [echo.map((x, i) => x + speech[i]), speech]]) {
+      const output = filteredCapture(rate, microphone, playback);
+      assert.equal(output.length, length);
+      const residual = output.reduce((sum, x, i) => sum + (x - (expected?.[i] ?? 0)) ** 2, 0);
+      const echoEnergy = echo.reduce((sum, x) => sum + x * x, 0);
+      assert.ok(residual < 0.18 * echoEnergy, `echo detected at ${rate} Hz and unrelated speech retained`);
+    }
+  }
+});
+
+await check("capture-worklet-registers-the-avip-processor", async () => {
+  const {processor, messages} = captureProcessor(16000, false);
+  const samples = Float32Array.from([0.1, 0.2, -0.1]);
+  processor.process([[samples]]);
+  assert.deepEqual(messages, [samples]);
   const voiceSource = readFileSync(new URL("./voice.js", import.meta.url), "utf8");
   assert.match(voiceSource, /from "\.\/avip-client\.js"/);
   assert.doesNotMatch(voiceSource, /new WebSocket/);

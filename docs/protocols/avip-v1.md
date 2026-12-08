@@ -252,10 +252,16 @@ uplink PCM is `send_audio`, and provider audio is packed as `audio_downlink`
 on the gateway clock (sequence and timestamp start at 0). Provider audio is
 split into nominal 20 ms frames. The gateway schedules up to 160 ms of
 playback ahead of a monotonic clock. After a silent gap, playback resumes
-from the current time. The gateway buffers up to 96,000 bytes (three seconds
-of PCM), including any in-flight frame. At capacity it drops excess audio
-and continues reading control events. A provider interruption clears unsent
-audio and emits `response.interrupted`. The gateway handles `turn_complete`
+from the current time. The gateway buffers up to three seconds of PCM, or
+twelve seconds for the llama.cpp Realtime provider, including any in-flight
+frame. At capacity it plays the buffered prefix and discards the rest of
+that reply while continuing to read control events. A live client can
+request `playback_truncation_notice: true` with `audio_output: true`.
+If negotiated, the gateway sends one
+`{"protocol":"avip/1","type":"response.audio_truncated"}` per truncated reply.
+The connection stays open. An interruption clears unsent audio and emits
+`response.interrupted` so the client can flush scheduled playback.
+The gateway handles `turn_complete`
 and `tool_call` internally and acknowledges tool calls with an empty result.
 A provider error, including GoAway, closes the socket with `1011` and the
 reason `Voice provider unavailable`.

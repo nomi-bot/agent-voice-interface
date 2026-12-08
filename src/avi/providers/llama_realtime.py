@@ -26,7 +26,7 @@ _PREROLL = _RATE // 5
 _START = _RATE * 60 // 1000
 _END = _RATE // 2
 _MAX_TURN = 25 * _RATE
-_MIN_RMS = 500
+_MIN_RMS = 350
 _MAX_PENDING_TOOLS = 8
 _INSTRUCTIONS = (
     "Respond with function calls, and interleaved text and audio. "
@@ -155,14 +155,15 @@ class LlamaRealtimeProvider:
             await self.close()
             raise
 
-    async def send_audio(self, pcm: bytes) -> None:
+    async def send_audio(self, pcm: bytes) -> bool:
         if not pcm or len(pcm) % 2 or len(pcm) > _PREROLL * 2:
             raise ValueError("Expected a bounded PCM16 audio chunk")
         length = len(pcm) // 2
         voiced = _voiced(pcm)
+        interrupt_playback = False
         async with self._lock:
             if self._turn_ended:
-                return
+                return False
             if not self._utterance_samples:
                 self._preroll.append(pcm)
                 self._preroll_samples += length
@@ -170,11 +171,13 @@ class LlamaRealtimeProvider:
                     self._preroll_samples -= len(self._preroll.popleft()) // 2
                 self._onset = self._onset + length if voiced else 0
                 if self._onset < _START:
-                    return
+                    return False
                 self._utterance_samples = self._preroll_samples
                 self._queued_audio.extend(self._preroll)
                 self._preroll.clear()
                 self._preroll_samples = self._onset = 0
+                # Generation can finish several seconds before playback.
+                interrupt_playback = self._response is None
                 await self._cancel_locked()
             else:
                 self._queued_audio.append(pcm)
@@ -182,6 +185,7 @@ class LlamaRealtimeProvider:
                 self._silence = 0 if voiced else self._silence + length
             self._turn_ended = self._silence >= _END or self._utterance_samples >= _MAX_TURN
             await self._flush_audio()
+        return interrupt_playback
 
     async def _flush_audio(self) -> None:
         if self._response is not None or self._pending:

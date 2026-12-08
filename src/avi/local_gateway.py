@@ -129,6 +129,7 @@ def main():
     import uvicorn
     from avi.agents.hermes_http import HermesHttpTransport
     from avi.main import app
+    from avi.pairing import Pairing
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", type=Path, required=True)
@@ -138,8 +139,15 @@ def main():
     parser.add_argument("--allow-query", action="append", default=[], help="Exact read-only query approved for dispatch")
     parser.add_argument("--read-only", action="store_true", help="Retrieve existing runs with new submissions disabled")
     parser.add_argument("--grant-seconds", type=int, default=900)
+    parser.add_argument("--trusted-text-profile", type=Path,
+                        help="Enable paired text delegation against this tool-free Hermes config.yaml")
     args = parser.parse_args()
-    if not args.read_only and not args.allow_query:
+    if args.trusted_text_profile:
+        if args.read_only or args.allow_query:
+            parser.error("Use trusted text with its own state directory and no other submission mode")
+        if not 1 <= args.grant_seconds <= 43200:
+            parser.error("Trusted text requires a lifetime of 1 to 43200 seconds")
+    if not args.read_only and not args.allow_query and not args.trusted_text_profile:
         parser.error("Supply an approved query or use --read-only")
     if not os.environ.get("HERMES_API_KEY"):
         parser.error("Set HERMES_API_KEY in the server environment")
@@ -147,17 +155,28 @@ def main():
 
     @asynccontextmanager
     async def lifespan(application):
-        transport = HermesHttpTransport(args.hermes_origin, os.environ["HERMES_API_KEY"])
+        transport = HermesHttpTransport(args.hermes_origin, os.environ["HERMES_API_KEY"],
+                                        text_profile=args.trusted_text_profile)
+        if args.trusted_text_profile:
+            try:
+                await transport.check_text_profile()
+            except BaseException:
+                await transport.close()
+                raise
         backend = HermesDurableBackend(HermesAgentAdapter(transport))
         async with default_lifespan(application), open_runtime(
             args.state_dir, backend=backend, owner=args.owner, scope=args.backend_scope,
             queries=args.allow_query, read_only=args.read_only, grant_seconds=args.grant_seconds,
             read_progress=transport.read_progress,
         ) as runtime:
+            if args.trusted_text_profile:
+                application.state.pairing = Pairing(args.state_dir, runtime.credentials, args.grant_seconds)
             application.state.durable_runtime = runtime
             try:
                 yield
             finally:
+                if args.trusted_text_profile:
+                    del application.state.pairing
                 del application.state.durable_runtime
 
     app.router.lifespan_context = lifespan

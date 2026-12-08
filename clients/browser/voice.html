@@ -3,366 +3,266 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>AVI browser voice</title>
-  <style>
-    :root { color-scheme: light; }
-    body {
-      margin: 0;
-      background: #f6f4ef;
-      color: #1d1a16;
-      font: 16px/1.45 system-ui, sans-serif;
-    }
-    main { max-width: 42rem; margin: 0 auto; padding: 2rem 1.25rem 3rem; }
-    h1 { font-size: 1.6rem; font-weight: 650; margin: 0 0 0.4rem; }
-    h2 { font-size: 1.05rem; margin: 1.6rem 0 0.4rem; }
-    p { margin: 0.4rem 0; }
-    button {
-      font: inherit;
-      background: #1d1a16;
-      color: #f6f4ef;
-      border: 0;
-      border-radius: 8px;
-      padding: 0.5rem 0.9rem;
-      margin: 0 0.45rem 0.45rem 0;
-    }
-    button.secondary { background: #fff; color: #1d1a16; border: 1px solid #1d1a16; }
-    button:disabled { opacity: 0.45; }
-    .panel {
-      background: #fff;
-      border: 1px solid #e2dcd0;
-      border-radius: 10px;
-      padding: 0.85rem 1rem;
-      margin: 0.8rem 0;
-    }
-    .warn { border-color: #8d3b2f; }
-    #status { font-weight: 650; }
-    dl { display: grid; grid-template-columns: 11rem 1fr; gap: 0.25rem 0.75rem; margin: 0.4rem 0; }
-    dt { color: #5e584e; }
-    dd { margin: 0; }
-    code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.92em; }
-    pre {
-      margin: 0.4rem 0 0;
-      padding: 0.75rem;
-      background: #f6f4ef;
-      border-radius: 8px;
-      overflow: auto;
-      max-height: 16rem;
-      font: 0.78rem/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    }
-    ul { margin: 0.3rem 0 0.3rem 1.2rem; padding: 0; }
-  </style>
+  <meta name="theme-color" content="#f4f7fb">
+  <title>AVI Voice Workspace</title>
+  <link rel="stylesheet" href="/voice/workspace.css">
+  <script type="module" src="/voice/workspace.js"></script>
 </head>
 <body>
-  <main>
-    <h1>AVI browser voice</h1>
-    <p>Microphone capture and speaker playback for the local AVIP gateway. The gateway connects to the configured voice provider and converts its audio to 16 kHz <code>pcm_s16le</code> for playback.</p>
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  <div class="workspace">
+    <aside class="rail">
+      <a class="brand" href="#session" aria-label="AVI Voice Interface">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+        <span><strong>AVI</strong><small>Voice Interface</small></span>
+      </a>
+      <nav class="navigation" aria-label="Workspace">
+        <a href="#session" aria-current="page"><i class="icon" data-icon="wave" aria-hidden="true"></i>Session</a>
+        <a href="#agents"><i class="icon" data-icon="agent" aria-hidden="true"></i>Agents</a>
+        <a href="#devices"><i class="icon" data-icon="device" aria-hidden="true"></i>Devices</a>
+        <a href="#diagnostics"><i class="icon" data-icon="diagnostics" aria-hidden="true"></i>Diagnostics</a>
+      </nav>
+      <div class="rail-gateway">
+        <i class="icon" data-icon="gateway" aria-hidden="true"></i>
+        <div><strong>Local gateway</strong><small id="gateway-address">127.0.0.1:8000</small></div>
+      </div>
+    </aside>
 
-    <div id="origin" class="panel"></div>
+    <div class="work-area">
+      <header class="topbar">
+        <div class="breadcrumb"><span>Workspace</span><span id="view-name">Session</span></div>
+        <div class="topbar-status">
+          <a class="label-chip live-session" id="live-session-link" href="#session" hidden>Session in progress</a>
+          <span class="status-pill gateway-state" id="gateway-state" data-tone="neutral" role="status">
+            <i aria-hidden="true"></i><span>Checking gateway</span>
+          </span>
+        </div>
+      </header>
 
-    <div class="panel">
-      <p><strong>Permission.</strong> Start asks this page for the microphone. Samples leave the browser only as AVIP audio frames sent to this page’s own gateway. On the mock path the mirror sends those same bytes back. On the Live path the gateway sends provider audio instead. Nothing is written to disk.</p>
-      <p><strong>Secure context.</strong> Browsers expose the microphone only on HTTPS, or on <code>http://localhost</code> and <code>http://127.0.0.1</code>. Opening the file directly (<code>file://</code>) or from another host will not prompt. This development gateway also accepts only <code>http://127.0.0.1:8000</code> and <code>http://localhost:8000</code>.</p>
-      <p><strong>Headphones.</strong> The mock path plays your microphone back through the speakers, and Live playback can feed the mic. Headphones keep that loop from building.</p>
+      <main id="main-content" tabindex="-1">
+        <noscript><p class="notice">Enable JavaScript to use the AVI workspace.</p></noscript>
+        <section id="session" data-view aria-labelledby="session-heading">
+          <div class="page-heading">
+            <div>
+              <h1 id="session-heading" tabindex="-1">Voice session</h1>
+              <p id="session-intro">Connect to AVI using this browser’s microphone and speaker.</p>
+            </div>
+            <span class="label-chip" id="session-path">Checking voice path</span>
+          </div>
+
+          <div class="delegation-option trusted-bar" id="trusted-bar" hidden>
+            <label><input id="trusted-enabled" type="checkbox" checked autocomplete="off"> <span id="paired-agent">Agent</span> · Trusted text</label>
+            <span id="trusted-status" role="status"></span>
+            <button class="text-link" type="button" id="unpair">Disconnect</button>
+          </div>
+          <div class="session-grid">
+            <section class="voice-console" aria-labelledby="channel-heading">
+              <div class="voice-stage" id="status-panel" data-state="idle">
+                <div class="stage-top">
+                  <h2 id="channel-heading"><i class="icon" data-icon="wave" aria-hidden="true"></i>Voice channel</h2>
+                  <span class="stage-time" id="session-time" aria-label="Session elapsed time">00:00</span>
+                </div>
+                <div class="signal">
+                  <canvas id="signal-canvas" aria-hidden="true"></canvas>
+                </div>
+                <div class="stage-copy">
+                  <h3 id="state-label">Ready to connect</h3>
+                  <p id="status" role="status">Start a session to enable your microphone.</p>
+                </div>
+                <div class="stage-levels" aria-hidden="true">
+                  <div><span>Input</span><i class="level"><b id="input-level"></b></i></div>
+                  <div><span>Output</span><i class="level"><b id="output-level"></b></i></div>
+                </div>
+              </div>
+              <div class="voice-controls">
+                <div class="audio-controls" aria-label="Audio controls" role="group">
+                  <button type="button" class="button control-button" id="microphone" aria-label="Mute microphone" aria-pressed="false" disabled>
+                    <i class="icon" data-icon="mic" aria-hidden="true"></i>Microphone
+                  </button>
+                  <button type="button" class="button control-button" id="stop-playback" aria-label="Mute speaker" aria-pressed="false" disabled>
+                    <i class="icon" data-icon="speaker" aria-hidden="true"></i>Speaker
+                  </button>
+                </div>
+                <div class="session-actions">
+                  <button type="button" class="button control-button" id="cancel-response" hidden disabled>
+                    <i class="icon" data-icon="interrupt" aria-hidden="true"></i>Interrupt
+                  </button>
+                  <button type="button" class="button primary" id="start" disabled>
+                    <i class="icon" data-icon="mic" aria-hidden="true"></i>Start session
+                  </button>
+                  <button type="button" class="button end-button" id="end" hidden disabled>
+                    <i class="icon" data-icon="stop" aria-hidden="true"></i><span>End session</span>
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            <aside class="panel session-context" aria-labelledby="activity-heading">
+              <div class="activity">
+                <h2 id="activity-heading"><i class="icon" data-icon="clock" aria-hidden="true"></i>Session activity</h2>
+                <div class="activity-empty" id="activity-empty">
+                  <p>Session events appear here.</p>
+                </div>
+                <ol class="activity-list" id="activity-list" aria-label="Session events" hidden></ol>
+              </div>
+              <div class="route-summary">
+                <h2>Audio route</h2>
+                <dl>
+                  <div><dt>Microphone</dt><dd id="route-input">Standby</dd></div>
+                  <div><dt>Speaker</dt><dd id="route-output">Standby</dd></div>
+                  <div><dt>Agent tasks</dt><dd id="route-tasks">Off</dd></div>
+                </dl>
+                <a class="text-link" href="#diagnostics">View diagnostics <i class="icon" data-icon="arrow" aria-hidden="true"></i></a>
+              </div>
+            </aside>
+          </div>
+
+          <div class="context-links">
+            <a class="context-link" href="#agents">
+              <span class="icon-tile"><i class="icon" data-icon="agent" aria-hidden="true"></i></span>
+              <span><strong>Agents</strong><small id="session-agent-summary">Voice and task runtimes</small></span>
+              <i class="icon" data-icon="arrow" aria-hidden="true"></i>
+            </a>
+            <a class="context-link" href="#devices">
+              <span class="icon-tile"><i class="icon" data-icon="device" aria-hidden="true"></i></span>
+              <span><strong>Devices</strong><small>Browser and connected AVIP clients</small></span>
+              <i class="icon" data-icon="arrow" aria-hidden="true"></i>
+            </a>
+          </div>
+        </section>
+
+        <section id="agents" data-view aria-labelledby="agents-heading" hidden>
+          <div class="page-heading">
+            <div>
+              <h1 id="agents-heading" tabindex="-1">Agents</h1>
+              <p>See which services this gateway can use and recover previous tasks.</p>
+            </div>
+          </div>
+          <div class="runtime-list">
+            <div class="panel runtime">
+              <span class="icon-tile"><i class="icon" data-icon="wave" aria-hidden="true"></i></span>
+              <div><h2>Voice provider</h2><p id="agent-voice-description">Checking the gateway’s voice configuration.</p></div>
+              <span class="status-pill" id="agent-voice-state" data-tone="neutral"><i aria-hidden="true"></i><span>Checking</span></span>
+            </div>
+            <section class="panel runtime">
+              <span class="icon-tile"><i class="icon" data-icon="agent" aria-hidden="true"></i></span>
+              <div><h2>Task runtime</h2><p id="agent-tasks-description">Checking support for durable tasks.</p></div>
+              <span class="status-pill" id="agent-tasks-state" data-tone="neutral"><i aria-hidden="true"></i><span>Checking</span></span>
+            </section>
+          </div>
+
+          <section class="panel run-panel" id="runs" aria-labelledby="runs-heading" hidden>
+            <h2 id="runs-heading">Local agent tasks</h2>
+            <p class="section-intro" id="grant-purpose">A local grant is a temporary AVI access token for agent tasks. AVI issues it separately from agent session IDs and task run IDs.</p>
+            <details class="grant-help">
+              <summary>How to get a local grant</summary>
+              <ol>
+                <li>On the machine running the AVI gateway, open <code>client.grant</code> in the gateway’s state directory. For the local voice demo, run <code>cat ~/avi-lfm3-demo/runtime/avi-state/client.grant</code> in that machine’s terminal.</li>
+                <li>Paste the token below. To delegate tasks by voice, check <strong>Enable agent tasks on my next voice session</strong>, then start a session.</li>
+              </ol>
+              <p>Treat the grant like a password. If you can’t access the file or the grant has expired, ask the gateway operator for a current grant.</p>
+            </details>
+            <form id="run-form" autocomplete="off" novalidate>
+              <div class="grant-row">
+                <label class="field" id="grant-field">Local grant
+                  <input id="run-grant" type="password" spellcheck="false" autocomplete="off" aria-describedby="grant-purpose">
+                </label>
+                <button id="run-recent" class="button secondary" type="button">Find my runs</button>
+              </div>
+              <div id="delegation-option" class="delegation-option" hidden>
+                <label><input id="voice-tasks" type="checkbox" autocomplete="off"> Enable agent tasks on my next voice session</label>
+                <a href="#session" class="text-link">Go to session <i class="icon" data-icon="arrow" aria-hidden="true"></i></a>
+              </div>
+              <label class="field" id="recent-field" hidden>Recent runs
+                <select id="run-list" autocomplete="off"></select>
+              </label>
+              <div class="run-lookup">
+                <label class="field">Run ID <input id="run-id" maxlength="128" spellcheck="false" autocomplete="off"></label>
+                <label class="field">After cursor <input id="run-cursor" type="number" min="0" step="1" value="0"></label>
+              </div>
+              <div class="run-actions">
+                <button id="run-result" class="button secondary" type="submit">Read result</button>
+                <button id="run-attach" class="button secondary" type="button">Replay updates</button>
+              </div>
+            </form>
+            <p class="run-status" id="run-status" role="status" hidden></p>
+            <div id="run-output" class="run-output" hidden></div>
+          </section>
+        </section>
+
+        <section id="devices" data-view aria-labelledby="devices-heading" hidden>
+          <div class="page-heading">
+            <div>
+              <h1 id="devices-heading" tabindex="-1">Devices</h1>
+              <p>See the browser, robots, and other AVIP clients on this gateway.</p>
+            </div>
+            <button id="refresh-devices" class="button secondary" type="button">
+              <i class="icon" data-icon="refresh" aria-hidden="true"></i>Refresh
+            </button>
+          </div>
+          <section class="panel device-panel" aria-labelledby="browser-heading">
+            <div class="device-heading">
+              <span class="icon-tile"><i class="icon" data-icon="device" aria-hidden="true"></i></span>
+              <div><h2 id="browser-heading">This browser</h2><p>Microphone and speaker</p></div>
+              <span class="status-pill" id="browser-device-state" data-tone="neutral"><i aria-hidden="true"></i><span>Standby</span></span>
+            </div>
+            <a href="#session" class="text-link">Open voice session <i class="icon" data-icon="arrow" aria-hidden="true"></i></a>
+          </section>
+          <section class="panel device-panel" aria-labelledby="connected-heading">
+            <div class="panel-heading"><h2 id="connected-heading">Other connected devices</h2><span class="label-chip" id="device-count" hidden></span></div>
+            <p class="section-intro">See the capabilities each AVIP device negotiated with this gateway.</p>
+            <p class="device-message" id="device-message" role="status">Checking for devices…</p>
+            <ul class="device-list" id="device-list" hidden></ul>
+          </section>
+        </section>
+
+        <section id="diagnostics" data-view aria-labelledby="diagnostics-heading" hidden>
+          <div class="page-heading">
+            <div>
+              <h1 id="diagnostics-heading" tabindex="-1">Diagnostics</h1>
+              <p>Inspect the gateway, media frames, and timing for this browser session.</p>
+            </div>
+          </div>
+          <div class="diagnostics-grid">
+            <section class="panel detail-panel">
+              <h2>Connection</h2>
+              <dl class="data-list">
+                <div><dt>Gateway</dt><dd id="diagnostic-origin"></dd></div>
+                <div><dt>Voice path</dt><dd id="diagnostic-path">Checking</dd></div>
+                <div><dt>Session ID</dt><dd id="diagnostic-session">—</dd></div>
+                <div><dt>Audio format</dt><dd>16 kHz mono PCM</dd></div>
+              </dl>
+              <p id="diagnostic-help" class="section-intro"></p>
+            </section>
+            <section class="panel detail-panel">
+              <h2>Media frames</h2>
+              <dl class="data-list counters">
+                <div><dt>Sent</dt><dd id="uplink">0</dd></div>
+                <div><dt>Received</dt><dd id="downlink">0</dd></div>
+                <div><dt>Scheduled</dt><dd id="played">0</dd></div>
+                <div><dt>Capture drops</dt><dd id="capture-drops">0</dd></div>
+                <div><dt>Transmit drops</dt><dd id="transmit-drops">0</dd></div>
+                <div><dt>Playback drops</dt><dd id="playback-drops">0</dd></div>
+              </dl>
+            </section>
+            <section class="panel detail-panel">
+              <h2>Session clock</h2>
+              <p class="section-intro">Times are relative to microphone capture in this page. Playback is measured when Web Audio schedules it.</p>
+              <dl class="data-list" id="metrics"></dl>
+            </section>
+            <section class="panel detail-panel">
+              <h2>Gateway setup</h2>
+              <p class="section-intro">Use loopback port 8000. To test audio without a voice provider, restart the gateway with <code>AVIP_MOCK_MEDIA=1</code> and use headphones.</p>
+              <p class="section-intro">Microphone permission is requested when you start a session.</p>
+            </section>
+          </div>
+          <details class="panel telemetry-panel" id="telemetry-details">
+            <summary>Telemetry report</summary>
+            <pre id="telemetry-report">Start a session to collect telemetry.</pre>
+          </details>
+        </section>
+      </main>
     </div>
-
-    <details class="panel" id="runs" hidden>
-      <summary>Local agent tasks</summary>
-      <p>Paste an operator-issued grant for each connection. Read a previous run without opening the microphone, or enable tasks for a new voice session.</p>
-      <p><label>Local grant <input id="run-grant" type="password" autocomplete="off" spellcheck="false" maxlength="43"></label></p>
-      <p><label><input id="voice-tasks" type="checkbox"> Enable agent tasks on my next voice session</label></p>
-      <p><label>Run ID <input id="run-id" maxlength="128" autocomplete="off"></label>
-        <label>After cursor <input id="run-cursor" type="number" min="0" step="1" value="0"></label></p>
-      <button id="run-recent" type="button">Find my runs</button>
-      <select id="run-list" aria-label="Recent runs" hidden></select>
-      <button id="run-result" type="button">Read result</button>
-      <button id="run-attach" type="button">Replay updates</button>
-      <pre id="run-output" aria-live="polite"></pre>
-    </details>
-
-    <p>
-      <button id="start" type="button">Start microphone</button>
-      <button id="stop-playback" type="button" class="secondary" disabled>Stop playback</button>
-      <button id="cancel-response" type="button" class="secondary" disabled>Cancel current answer</button>
-      <button id="end" type="button" class="secondary" disabled>End session</button>
-    </p>
-    <div id="status-panel" class="panel">
-      <p id="status" role="status" aria-live="polite">Idle. Press Start to request the microphone.</p>
-    </div>
-
-    <h2>Session</h2>
-    <dl>
-      <dt>Uplink frames</dt><dd id="uplink">0</dd>
-      <dt>Downlink frames</dt><dd id="downlink">0</dd>
-      <dt>Scheduled playback frames</dt><dd id="played">0</dd>
-      <dt>Capture drops</dt><dd id="capture-drops">0</dd>
-      <dt>Transmit drops</dt><dd id="transmit-drops">0</dd>
-      <dt>Playback drops</dt><dd id="playback-drops">0</dd>
-    </dl>
-
-    <h2>Timing hooks</h2>
-    <p>Session clock only (<code>performance.now</code> on this page). <code>capture-start</code>, <code>session-start</code>, <code>first-uplink</code>, <code>first-downlink</code>, and <code>playback-start</code> share that clock. Playback-start records when Web Audio schedules a buffer. Audible onset requires a separate measurement. The JSON report below also stores one wall-clock anchor so the session can be placed on a timeline. Neither clock is the AVIP media timestamp, and neither is a cross-host latency.</p>
-    <dl id="metrics">
-      <dt>capture-start</dt><dd>—</dd>
-      <dt>first-uplink</dt><dd>—</dd>
-      <dt>first-downlink</dt><dd>—</dd>
-      <dt>playback-start</dt><dd>—</dd>
-    </dl>
-
-    <h2>Telemetry report</h2>
-    <p>Same object <code>voice.telemetry.report()</code> writes. Cost fields stay null on the mock mirror. The report has no audio bytes and no API key.</p>
-    <pre id="telemetry-report">—</pre>
-
-    <h2>Manual checks</h2>
-    <ul>
-      <li>Deny the microphone prompt. The page reports permission denied and does not keep a capture track. No session is opened.</li>
-      <li>Allow the microphone, then press Stop playback. Uplink frames keep increasing, the speaker goes quiet, and the session stays open. That button does not send a cancel.</li>
-      <li>Unplug the headset or stop the browser’s microphone. The page reports that the track ended, capture stops, and the session stays open until you end it or the socket closes.</li>
-      <li>Stop the gateway. The page reports the disconnect and releases the microphone.</li>
-      <li>Start the gateway with neither Live credentials nor <code>AVIP_MOCK_MEDIA=1</code>. The page reports that audio was not negotiated and releases the microphone.</li>
-    </ul>
-  </main>
-  <script type="module">
-    import {AvipBrowserClient} from "/voice/avip-client.js";
-    import {BrowserVoice, developmentGatewayOrigin, secureContext, VOICE_METRICS} from "/voice/voice.js";
-
-    const startButton = document.querySelector("#start");
-    const stopPlaybackButton = document.querySelector("#stop-playback");
-    const cancelResponseButton = document.querySelector("#cancel-response");
-    const endButton = document.querySelector("#end");
-    const statusNode = document.querySelector("#status");
-    const statusPanel = document.querySelector("#status-panel");
-    const originNode = document.querySelector("#origin");
-
-    const gate = secureContext(location);
-    const gateway = developmentGatewayOrigin(location);
-    if (!gate.ok) {
-      originNode.classList.add("warn");
-      originNode.textContent = gate.message;
-      startButton.disabled = true;
-    } else if (!gateway) {
-      originNode.classList.add("warn");
-      originNode.textContent = "This page can use the microphone here, but this development gateway only accepts http://127.0.0.1:8000 and http://localhost:8000. Open /voice on that gateway.";
-      startButton.disabled = true;
-    } else {
-      originNode.textContent = `Origin ${location.origin} is a localhost secure context this gateway accepts.`;
-    }
-
-    const runsPanel = document.querySelector("#runs");
-    const grantInput = document.querySelector("#run-grant");
-    const voiceTasks = document.querySelector("#voice-tasks");
-    const runId = document.querySelector("#run-id");
-    const runCursor = document.querySelector("#run-cursor");
-    const recentButton = document.querySelector("#run-recent");
-    const runList = document.querySelector("#run-list");
-    const resultButton = document.querySelector("#run-result");
-    const attachButton = document.querySelector("#run-attach");
-    const runOutput = document.querySelector("#run-output");
-    const localTasks = location.origin === "http://127.0.0.1:8000";
-    runsPanel.hidden = !localTasks;
-
-    function consumeGrant() {
-      const grant = grantInput.value;
-      grantInput.value = "";
-      return grant;
-    }
-
-    async function readRun(operation) {
-      if (!localTasks || resultButton.disabled) return;
-      const replay = operation === "attach";
-      const discover = operation === "recent";
-      runList.hidden = true;
-      runList.replaceChildren();
-      const id = runId.value.trim();
-      const cursor = runCursor.valueAsNumber;
-      recentButton.disabled = resultButton.disabled = attachButton.disabled = true;
-      runOutput.textContent = "Connecting…";
-      const client = new AvipBrowserClient({
-        url: `ws://${location.host}/ws/avip`,
-        requestId: `lookup-${crypto.randomUUID()}`,
-        deviceId: "browser-run-lookup",
-        capabilities: {durable_runs: true, ...(discover ? {durable_run_discovery: true} : {})},
-      });
-      let grant = consumeGrant();
-      try {
-        await client.connect();
-        await client.start();
-        await client.authenticateRun(grant);
-        grant = null;
-        if (discover) {
-          const runs = await client.recentRuns();
-          runOutput.textContent = runs.length ? "Choose a run. Paste a grant to read or replay it." : "No recent runs.";
-          const prompt = new Option("Choose a run", "");
-          runList.replaceChildren(prompt, ...runs.map((row) => new Option(`${row.run_id} · ${row.state}`, row.run_id)));
-          runList.hidden = !runs.length;
-          return;
-        }
-        const response = await client.readRun(id, replay ? cursor : null);
-        runOutput.textContent = JSON.stringify(response, null, 2);
-        if (replay && id === runId.value.trim() && cursor === runCursor.valueAsNumber) {
-          runCursor.value = String(response.cursor);
-        }
-      } catch {
-        runOutput.textContent = "Could not read the run. Check the run ID, cursor, local grant and gateway configuration.";
-      } finally {
-        grant = null;
-        client.close();
-        recentButton.disabled = resultButton.disabled = attachButton.disabled = false;
-      }
-    }
-
-    recentButton.addEventListener("click", () => readRun("recent"));
-    resultButton.addEventListener("click", () => readRun("result"));
-    attachButton.addEventListener("click", () => readRun("attach"));
-    runList.addEventListener("change", () => {
-      runId.value = runList.value;
-      runCursor.value = "0";
-    });
-    runId.addEventListener("input", () => { runCursor.value = "0"; runOutput.textContent = ""; });
-
-    let voice = null;
-    let ending = false;
-
-    function render() {
-      cancelResponseButton.disabled = !voice?.running || voice.activeResponseId === null;
-      const stats = voice ? voice.stats : null;
-      document.querySelector("#uplink").textContent = stats ? String(stats.uplinkFrames) : "0";
-      document.querySelector("#downlink").textContent = stats ? String(stats.downlinkFrames) : "0";
-      document.querySelector("#played").textContent = stats ? String(stats.playbackFrames) : "0";
-      document.querySelector("#capture-drops").textContent = stats ? String(stats.captureDrops) : "0";
-      document.querySelector("#transmit-drops").textContent = stats ? String(stats.transmitDrops) : "0";
-      document.querySelector("#playback-drops").textContent = stats ? String(stats.playbackDrops) : "0";
-      const base = voice && voice.metrics["capture-start"];
-      const rows = VOICE_METRICS.map((name) => {
-        const at = voice && Object.prototype.hasOwnProperty.call(voice.metrics, name) ? voice.metrics[name] : null;
-        const value = at == null ? "—" : (base == null ? `${at.toFixed(1)} ms` : `${(at - base).toFixed(1)} ms after capture-start`);
-        return `<dt>${name}</dt><dd>${value}</dd>`;
-      });
-      document.querySelector("#metrics").innerHTML = rows.join("");
-      const report = voice ? voice.telemetry.report() : null;
-      document.querySelector("#telemetry-report").textContent = report ? JSON.stringify(report, null, 2) : "—";
-    }
-
-    function setStatus(text, warn) {
-      statusNode.textContent = text;
-      statusPanel.classList.toggle("warn", Boolean(warn));
-    }
-
-    function describe(name, detail) {
-      if (detail && detail.message) return detail.message;
-      if (name === "requesting-permission") return "Requesting microphone permission…";
-      if (name === "connecting") return "Microphone is live. Opening the AVIP session…";
-      if (name === "live") return "Connected. Microphone audio is going to the gateway. Use headphones.";
-      if (name === "avip-error") return "The gateway reported a media error. The page is still listening.";
-      return name;
-    }
-
-    const warnings = new Set([
-      "permission-denied",
-      "insecure-origin",
-      "device-ended",
-      "disconnected",
-      "audio-unavailable",
-      "capture-failed",
-      "playback-failed",
-      "uplink-stalled",
-    ]);
-
-    function resetButtons() {
-      startButton.disabled = !gate.ok || !gateway;
-      stopPlaybackButton.disabled = true;
-      endButton.disabled = true;
-    }
-
-    startButton.addEventListener("click", async () => {
-      startButton.disabled = true;
-      endButton.disabled = false;
-      const tasksRequested = localTasks && voiceTasks.checked;
-      voiceTasks.checked = false;
-      let grant = tasksRequested ? consumeGrant() : null;
-      const session = new BrowserVoice({
-        onMetric() { render(); },
-        onStats() { render(); },
-        onStatus(name, detail) {
-          if (voice !== session) return;
-          setStatus(describe(name, detail), warnings.has(name));
-          render();
-          if (name === "disconnected" || name === "ended" || name === "audio-unavailable" || name === "uplink-stalled") {
-            resetButtons();
-          }
-        },
-      });
-      voice = session;
-      ending = false;
-      try {
-        await session.start({
-          connect: async (lease) => {
-            const suffix = globalThis.crypto && crypto.randomUUID ? crypto.randomUUID() : String(Date.now());
-            const client = new AvipBrowserClient({
-              url: `ws://${location.host}/ws/avip`,
-              requestId: `req-${suffix}`.slice(0, 128),
-              deviceId: "browser-voice-001",
-              capabilities: {
-                response_cancel: true,
-                audio_input: true,
-                voice_path_report: true,
-                audio_output: true,
-                camera: false,
-                display: false,
-                robot_actions: false,
-                ...(tasksRequested ? {durable_runs: true} : {}),
-              },
-            });
-            // Ownership moves here, before the handshake. A later throw is
-            // closed by BrowserVoice, along with the microphone.
-            lease.adopt(client);
-            await client.connect();
-            const ready = await client.start();
-            if (tasksRequested) await client.authenticateRun(grant);
-            grant = null;
-            return {client, ready};
-          },
-        });
-        if (voice !== session || !session.running) return;
-        stopPlaybackButton.disabled = false;
-        endButton.disabled = false;
-        render();
-      } catch (error) {
-        if (voice !== session || ending) return;
-        setStatus(error.message || "The voice session did not start.", true);
-        resetButtons();
-      } finally {
-        grant = null;
-      }
-    });
-
-    cancelResponseButton.addEventListener("click", () => {
-      try {
-        voice?.cancelResponse();
-      } catch {
-        setStatus("The gateway connection closed before the answer could be cancelled.", true);
-      }
-    });
-
-    stopPlaybackButton.addEventListener("click", () => {
-      if (!voice) return;
-      voice.stopPlayback();
-      stopPlaybackButton.disabled = true;
-      render();
-    });
-
-    endButton.addEventListener("click", async () => {
-      endButton.disabled = true;
-      stopPlaybackButton.disabled = true;
-      const session = voice;
-      ending = true;
-      grantInput.value = "";
-      if (session) await session.stop();
-      if (voice !== session) return;
-      resetButtons();
-      render();
-    });
-
-    render();
-  </script>
+  </div>
 </body>
 </html>

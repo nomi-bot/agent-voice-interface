@@ -91,8 +91,8 @@ node clients/browser/voice-soak.mjs --frames 20 --live ws://127.0.0.1:8000/ws/av
 The headless live probe has no speaker, so `playback-start` is absent and
 `speakerDrops` stays 0. The Node live probe uses the real `BrowserVoice` path
 with a frozen speaker clock, and paces on each downlink so the 8-message
-receive cap is not overrun. The page at `http://127.0.0.1:8000/voice` shows
-the same report while a real microphone is open. Use headphones.
+receive cap is not overrun. Open **Diagnostics** in the workspace at
+`http://127.0.0.1:8000/voice` to see the browser session’s telemetry report.
 
 ## Interface
 
