@@ -25,6 +25,9 @@ packages = ["src/avi", "src/avip_client"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "clients/browser/voice.html" = "avi/_browser/voice.html"
+"clients/browser/workspace.css" = "avi/_browser/workspace.css"
+"clients/browser/workspace.js" = "avi/_browser/workspace.js"
+"clients/browser/run-panel.js" = "avi/_browser/run-panel.js"
 "clients/browser/avip-client.js" = "avi/_browser/avip-client.js"
 "clients/browser/pcm.js" = "avi/_browser/pcm.js"
 "clients/browser/voice.js" = "avi/_browser/voice.js"

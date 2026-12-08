@@ -75,8 +75,8 @@ python -m avi.local_gateway --state-dir ~/.avi-local --owner demo \
   --allow-query 'Summarize the greeting.'
 ```
 
-The launcher binds port 8000 and creates a private state directory. On
-`http://127.0.0.1:8000/voice`, expand **Local agent tasks**. Paste the value
+The launcher binds port 8000 and creates a private state directory. Open
+`http://127.0.0.1:8000/voice#agents` and find **Local agent tasks**. Paste the value
 from `~/.avi-local/client.grant` into **Local grant**. **Find my runs** lists
 up to 16 recent IDs. Choose one, paste the grant again and use **Read result**
 or **Replay updates**. These operations work without a microphone or Gemini.
@@ -84,8 +84,8 @@ An empty list is expected before the first task.
 
 For voice delegation, configure the [local LFM3 provider]
 (docs/providers/llama-realtime.md) before starting the launcher. Paste
-the grant, select **Enable agent tasks on my next voice session**, then start
-the microphone. The example authorizes exactly `Summarize the greeting.`
+the grant, select **Enable agent tasks on my next voice session**, then choose
+**Start session** in **Session**. The example authorizes exactly `Summarize the greeting.`
 including capitalization and punctuation. The tool argument must match that
 string. Each additional approved query requires its own `--allow-query`.
 
@@ -244,9 +244,10 @@ the mock mirror enabled and open the voice page on that same origin. Use
 headphones. The page asks for microphone permission, sends 20 ms PCM uplink
 frames, and plays 16 kHz downlink. On the mock path those bytes are the
 microphone again. On the Live path they are the provider after 24 kHz to
-16 kHz resampling in the gateway. **Stop playback** flushes only the
-local speaker. It does not send a control message and it does not close the
-session. If the WebSocket send queue reaches 8 unsent nominal frames, later
+16 kHz resampling in the gateway. Use **Speaker** to mute or resume local
+playback while the session continues. Use **Interrupt** to cancel the current
+response when the provider supports it. **Microphone** sends silence while
+muted. If the WebSocket send queue reaches 8 unsent nominal frames, later
 microphone frames are dropped and counted. A dropped frame does not advance
 the uplink sequence. It does advance the sender media clock, so the next sent
 frame's timestamp shows the gap. A queue with no byte budget closes
@@ -260,8 +261,12 @@ AVIP_MOCK_MEDIA=1 python3.12 -m uvicorn avi.main:app --host 127.0.0.1 --port 800
 Open `http://127.0.0.1:8000/voice` (or `http://localhost:8000/voice` if that is
 the host you bound). `file://` and any other origin cannot use this page: the
 microphone needs a secure context, and the gateway only accepts those two
-origins. Leave Live unconfigured and `AVIP_MOCK_MEDIA` unset and the page
-reports that audio was not negotiated.
+origins. The workspace reports **Set up a voice path** when the server has
+neither a live provider nor audio loopback configured.
+
+**Devices** shows the other active AVIP connections on this gateway and their
+negotiated capabilities. Device IDs are client-supplied labels. **Diagnostics**
+shows frame counts, session timing, and the telemetry report.
 
 The one-frame console paste is still
 [tests/fixtures/browser-avip-client.js](tests/fixtures/browser-avip-client.js).
@@ -282,9 +287,7 @@ provider. It is not part of the unit suite. Clocks, the live mock-mirror
 probe, and the credential rule are in
 [voice telemetry](docs/voice-telemetry.md).
 
-`python3.12 -m unittest discover -s tests -v` runs `voice-check.mjs`. The manual
-negative paths (permission denied, unplug, gateway stop) are listed on the
-voice page.
+`python3.12 -m unittest discover -s tests -v` runs `voice-check.mjs`.
 
 That variable is exact: only `1` enables the mirror, and only when Live is
 not configured. It does not enable robot actions. The mirror copies PCM into a
@@ -300,10 +303,9 @@ stays open, and the refused frame keeps its sequence.
 ## Security and integration boundaries
 
 Bind to loopback only. Both `/ws` and `/ws/avip` check exact localhost origins on
-port 8000; this is defense in depth, **not authentication**. `GET /voice` is the
-local microphone demo on that same origin. It requests microphone permission in
-the browser and sends PCM only to that gateway. Stopping playback does not send
-a cancel. Do not expose the
+port 8000; this is defense in depth, **not authentication**. `GET /voice` serves
+the workspace on that same origin. It requests microphone permission in the
+browser and sends PCM only to that gateway. Do not expose the
 development service through a proxy or bind it remotely. Mock requests execute no tools.
 Future agent integrations must retain their own authorisation and approval
 controls. Treat voice transcripts and tool arguments as untrusted input.

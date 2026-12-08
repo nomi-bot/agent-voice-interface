@@ -685,6 +685,9 @@ class ProviderContractTests(unittest.IsolatedAsyncioTestCase):
 
         names = (
             "voice.html",
+            "workspace.css",
+            "workspace.js",
+            "run-panel.js",
             "avip-client.js",
             "pcm.js",
             "voice.js",
@@ -748,6 +751,9 @@ class BrowserAssetPackagingTests(unittest.TestCase):
                 names = set(archive.namelist())
             for asset in (
                 "voice.html",
+                "workspace.css",
+                "workspace.js",
+                "run-panel.js",
                 "avip-client.js",
                 "pcm.js",
                 "voice.js",
@@ -826,6 +832,9 @@ class BrowserAssetPackagingTests(unittest.TestCase):
                 _wait_http(port, process)
                 paths = (
                     "/voice",
+                    "/voice/workspace.css",
+                    "/voice/workspace.js",
+                    "/voice/run-panel.js",
                     "/voice/voice.js",
                     "/voice/pcm.js",
                     "/voice/avip-client.js",
@@ -842,7 +851,10 @@ class BrowserAssetPackagingTests(unittest.TestCase):
                         self.assertTrue(bodies[path], path)
                 self.assertIn(b"./telemetry.js", bodies["/voice/voice.js"])
                 self.assertIn(b"VoiceTelemetry", bodies["/voice/telemetry.js"])
-                self.assertIn(b"/voice/voice.js", bodies["/voice"])
+                self.assertIn(b"/voice/workspace.js", bodies["/voice"])
+                self.assertIn(b"/voice/workspace.css", bodies["/voice"])
+                self.assertIn(b"./voice.js", bodies["/voice/workspace.js"])
+                self.assertIn(b"./run-panel.js", bodies["/voice/workspace.js"])
             finally:
                 if process.poll() is None:
                     process.terminate()

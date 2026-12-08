@@ -189,6 +189,7 @@ class AvipSession:
         self._monotonic = time.monotonic if monotonic is None else monotonic
         self._sleeper = asyncio.sleep if sleeper is None else sleeper
         self.session_id: str | None = None
+        self.requested_capabilities: Capabilities | None = None
         self.negotiated: Capabilities | None = None
         self.delivery: MediaDelivery | None = None
         self.sink: MockMediaSink | None = None
@@ -270,6 +271,7 @@ class AvipSession:
             ready["voice_path"] = "provider" if self._provider_open else "mock-mirror"
         await self._send(ready)
         self.session_id = ready["session_id"]
+        self.requested_capabilities = start.capabilities
         self.voice_session.activate(
             ready["session_id"],
             request_id=start.request_id,
@@ -697,6 +699,7 @@ class AvipSession:
                     self.delivery.clear()
                 self.delivery = None
                 self.session_id = None
+                self.requested_capabilities = None
                 self.negotiated = None
                 self._provider_open = False
 

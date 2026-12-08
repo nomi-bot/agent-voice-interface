@@ -30,6 +30,7 @@ function pageLocation(origin) {
 function makeTrack() {
   return {
     readyState: "live",
+    enabled: true,
     stopped: false,
     _ended: null,
     addEventListener(type, fn) {
@@ -469,6 +470,47 @@ await check("stop-playback-is-local", async () => {
     assert.equal(names(ctx.statuses).includes("disconnected"), false);
     assert.equal(names(ctx.statuses).includes("ended"), false);
     assert.equal(ctx.statuses.find((item) => item.name === "playback-stopped").detail.scope, "local");
+  } finally {
+    await ctx.voice.stop();
+  }
+});
+
+await check("microphone-mute-sends-silence-and-can-be-reversed", async () => {
+  const ctx = boot();
+  try {
+    await ctx.start;
+    const [track] = ctx.media.created;
+    const sound = new Float32Array(320).fill(0.5);
+    ctx.audio.samples(sound, 16000);
+    ctx.voice.setMicrophoneMuted(true);
+    assert.equal(track.enabled, false);
+    ctx.audio.samples(sound, 16000);
+    ctx.voice.setMicrophoneMuted(false);
+    assert.equal(track.enabled, true);
+    ctx.audio.samples(sound, 16000);
+    const frames = ctx.client.writes.map((frame) => unpackFrame(frame));
+    assert.deepEqual(frames.map((frame) => frame.sequence), [0, 1, 2]);
+    assert.deepEqual(frames[1].payload, SILENCE);
+    assert.deepEqual(frames[0].payload, floatToS16le(sound));
+    assert.deepEqual(frames[2].payload, frames[0].payload);
+  } finally {
+    await ctx.voice.stop();
+  }
+});
+
+await check("speaker-can-resume-without-replaying-muted-audio", async () => {
+  const ctx = boot();
+  try {
+    await ctx.start;
+    ctx.voice.stopPlayback();
+    pushDownlink(ctx.client, floatToS16le(new Float32Array(320).fill(0.25)));
+    await flush();
+    assert.equal(ctx.audio.played.length, 0);
+    ctx.voice.resumePlayback();
+    pushDownlink(ctx.client, SILENCE);
+    await flush();
+    assert.deepEqual(ctx.audio.played, [SILENCE]);
+    assert.deepEqual(ctx.client.writes, []);
   } finally {
     await ctx.voice.stop();
   }

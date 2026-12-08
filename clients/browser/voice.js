@@ -25,6 +25,15 @@ import {VOICE_MARKS, VoiceTelemetry} from "./telemetry.js";
 // added for the measurement report. The other four are the JEV-24 names.
 export const VOICE_METRICS = VOICE_MARKS;
 
+function peakLevel(payload) {
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  let peak = 0;
+  for (let offset = 0; offset < view.byteLength; offset += 2) {
+    peak = Math.max(peak, Math.abs(view.getInt16(offset, true)));
+  }
+  return peak / 32768;
+}
+
 // One capture callback keeps the newest frames and counts the rest as drops.
 // The depth is the same 8-frame cap as MediaDelivery and the speaker buffer.
 export function trimCaptureBurst(frames, depth = MAX_BUFFER_FRAMES) {
@@ -351,6 +360,7 @@ export class BrowserVoice {
     onMetric = () => {},
     onStatus = () => {},
     onStats = () => {},
+    onLevel = null,
     media = browserMedia(),
     audio = createBrowserAudio(),
     downlinkRateHz = SAMPLE_RATE_HZ,
@@ -360,6 +370,7 @@ export class BrowserVoice {
     this.onMetric = onMetric;
     this.onStatus = onStatus;
     this.onStats = onStats;
+    this.onLevel = onLevel;
     this.media = media;
     this.audio = audio;
     this.downlinkRateHz = downlinkRateHz;
@@ -386,6 +397,7 @@ export class BrowserVoice {
     this.chunker = new FrameChunker();
     this.running = false;
     this.captureLive = false;
+    this.microphoneMuted = false;
     this.playbackHalted = false;
     this.playbackGeneration = 0;
     this.activeResponseId = null;
@@ -617,6 +629,8 @@ export class BrowserVoice {
     if (!this.captureLive || !this.client || this.client.state === "closed") return;
     let frames;
     try {
+      // A capture callback may still carry samples queued before the track was muted.
+      if (this.microphoneMuted) samples = new Float32Array(samples.length);
       frames = this.chunker.push(samples, sampleRate);
     } catch (error) {
       this.onStatus("capture-failed", {message: error.message});
@@ -663,6 +677,7 @@ export class BrowserVoice {
       }
       break;
     }
+    if (sent && this.onLevel) this.onLevel("input", peakLevel(frames[sent - 1]));
     if (sent || dropped || trimmed.dropped) this._touchStats();
   }
 
@@ -706,6 +721,7 @@ export class BrowserVoice {
       this.stats.playbackFrames += 1;
       this._markAt("playback-start", scheduledAt);
       this.telemetry.noteAudible(scheduledAt);
+      if (this.onLevel) this.onLevel("output", peakLevel(scheduled.payload));
     } else {
       this.stats.playbackDrops += 1;
     }
@@ -771,13 +787,28 @@ export class BrowserVoice {
     this._touchStats();
   }
 
+  setMicrophoneMuted(muted) {
+    if (!this.running || !this.captureLive || this.microphoneMuted === muted) return;
+    this.microphoneMuted = muted;
+    for (const track of this.stream.getAudioTracks()) track.enabled = !muted;
+    this.chunker.reset();
+    if (muted) this.onLevel?.("input", 0);
+  }
+
   stopPlayback() {
     this.playbackHalted = true;
     if (this.speaker) this.speaker.stop();
+    this.onLevel?.("output", 0);
     this.onStatus("playback-stopped", {
       scope: "local",
       message: "Speaker playback stopped on this page. The session is still open, and no cancel was sent.",
     });
+  }
+
+  resumePlayback() {
+    if (!this.running || !this.playbackHalted) return;
+    this.playbackHalted = false;
+    this.onStatus("playback-resumed", {scope: "local"});
   }
 
   async stop() {
