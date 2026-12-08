@@ -10,6 +10,12 @@ Give every AI agent and robot a natural voice.
 AVI is an open-source, plug-and-play voice interaction layer, independent of
 agent runtimes and model vendors. It is not an agent framework.
 
+![AVI Voice Workspace ready to connect, with microphone and speaker controls, session activity, and links to Agents and Devices](docs/voice-workspace.png)
+
+With a live voice provider configured, open [the local workspace](http://127.0.0.1:8000/voice)
+and choose **Start session** to talk. Voice chat needs microphone access.
+You only need a local grant to look up or delegate agent tasks.
+
 ## Current status: initialization skeleton
 
 The current implementation supplies a Python 3.12+ FastAPI gateway, four adapter contracts,
