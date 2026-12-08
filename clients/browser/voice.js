@@ -263,7 +263,7 @@ export function createBrowserAudio() {
       if (!context || context.state === "closed") context = new Context({sampleRate: SAMPLE_RATE_HZ});
       return context;
     },
-    async open({stream, onSamples}) {
+    async open({stream, onSamples, playbackReference = false}) {
       const ctx = this.begin();
       if (ctx.state === "suspended") await ctx.resume();
       streamSource = ctx.createMediaStreamSource(stream);
@@ -271,14 +271,23 @@ export function createBrowserAudio() {
       mute = ctx.createGain();
       mute.gain.value = 0;
       mute.connect(ctx.destination);
+      gain = ctx.createGain();
+      gain.gain.value = PLAYBACK_GAIN;
+      gain.connect(ctx.destination);
       if (ctx.audioWorklet && typeof AudioWorkletNode !== "undefined") {
         try {
           await ctx.audioWorklet.addModule(CAPTURE_WORKLET_URL);
-          const node = new AudioWorkletNode(ctx, "avip-capture");
+          const node = new AudioWorkletNode(ctx, "avip-capture", {
+            numberOfInputs: playbackReference ? 2 : 1,
+            channelCount: 1,
+            channelCountMode: "explicit",
+            processorOptions: {playbackReference},
+          });
           node.port.onmessage = (event) => {
             if (event.data instanceof Float32Array) onSamples(event.data, ctx.sampleRate);
           };
           streamSource.connect(node);
+          if (playbackReference) gain.connect(node, 0, 1);
           // The worklet has to stay in the graph or the browser stops pulling it.
           // The gain is zero so the microphone is not monitored through the speakers.
           node.connect(mute);
@@ -300,9 +309,6 @@ export function createBrowserAudio() {
         processor.connect(mute);
         captureNode = processor;
       }
-      gain = ctx.createGain();
-      gain.gain.value = PLAYBACK_GAIN;
-      gain.connect(ctx.destination);
       const speaker = new SpeakerBuffer({
         now: () => ctx.currentTime,
         play(payload, when) {
@@ -581,6 +587,7 @@ export class BrowserVoice {
       const audio = await this.audio.open({
         stream: this.stream,
         onSamples: (samples, sampleRate) => this._onSamples(samples, sampleRate),
+        playbackReference: this.client.voicePath === "provider",
       });
       this.speaker = audio.speaker;
       if (this._shutdownDone) throw voiceError("session_closed", "Voice session was closed.");

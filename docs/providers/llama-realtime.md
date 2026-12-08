@@ -24,7 +24,9 @@ Set `AVI_LLAMA_REALTIME_URL=ws://127.0.0.1:18899/v1/realtime` in the AVI server 
 
 Use the [local Hermes launcher](../../README.md#run-the-local-hermes-gateway) with the same `AVI_LLAMA_REALTIME_URL`. The local voice provider advertises the two delegation tools on connections that negotiate durable runs. The launcher authenticates the client and checks the exact query against the operator's approved queries before forwarding it to Hermes. Ask for the result of the last task in the same voice conversation to retrieve its retained result and hear it spoken. After reconnecting, supply the AVI run ID or use the browser's run lookup.
 
-The adapter uses a fixed PCM energy threshold to detect speech, so microphone gain, room noise and echo affect turn detection. New speech can also interrupt playback after generation finishes. Test the target microphone and speaker before relying on acoustic interruption or latency. Structured query extraction can vary by utterance and language. Authorization still requires an exact approved query.
+Live browser sessions on browsers with AudioWorklet support use the speaker signal as a reference to reduce echo before sending microphone audio. The browser still requests its built-in echo cancellation. The LFM3 adapter detects quieter speech with a fixed PCM energy threshold. Microphone gain and room noise still affect turn detection. New speech can interrupt playback after generation finishes. Test the target microphone and speaker before relying on acoustic interruption or latency.
+
+Structured query extraction can vary by utterance and language. Authorization still requires an exact approved query.
 
 AVI queues up to twelve seconds of PCM when the model generates faster than playback. The browser still receives at most 160 ms ahead of the gateway clock. If the queue fills, the browser can report that the reply audio was cut short.
 

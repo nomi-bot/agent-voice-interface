@@ -1009,15 +1009,68 @@ await check("telemetry-report-uses-the-session-clock", async () => {
   }
 });
 
-await check("capture-worklet-registers-the-avip-processor", async () => {
-  let registered = null;
-  globalThis.AudioWorkletProcessor = class {};
-  globalThis.registerProcessor = (name) => {
-    registered = name;
-  };
+function captureProcessor(rate, playbackReference) {
+  const messages = [];
+  let registration;
   const source = readFileSync(new URL("./capture-worklet.js", import.meta.url), "utf8");
-  new Function(source)();
-  assert.equal(registered, "avip-capture");
+  class TestWorklet {
+    port = {postMessage: (pcm) => messages.push(pcm.slice())};
+  }
+  new Function("AudioWorkletProcessor", "registerProcessor", "sampleRate", source)(
+    TestWorklet, (name, Processor) => { registration = {name, Processor}; }, rate,
+  );
+  assert.equal(registration.name, "avip-capture");
+  return {processor: new registration.Processor({processorOptions: {playbackReference}}), messages};
+}
+
+function filteredCapture(rate, microphone, playback) {
+  const {processor, messages} = captureProcessor(rate, true);
+  for (let start = 0; start < microphone.length; start += 128) {
+    processor.process([
+      [microphone.subarray(start, start + 128)],
+      playback ? [playback.subarray(start, start + 128)] : [],
+    ]);
+  }
+  return Float32Array.from(messages.flatMap((chunk) => Array.from(chunk)));
+}
+
+function bandLimitedSignal(length, scale, seed) {
+  const samples = new Float32Array(length);
+  let value = 0;
+  for (let i = 0; i < length; i += 1) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    value = value * 0.86 + (seed / 2 ** 32 - 0.5) * scale;
+    samples[i] = value;
+  }
+  return samples;
+}
+
+await check("worklet-removes-playback-echo-and-retains-speech-during-playback", async () => {
+  for (const rate of [16000, 48000]) {
+    const length = rate / 2;
+    const delay = Math.round(rate * 0.083) + 1;
+    const playback = bandLimitedSignal(length, 0.54, 91);
+    playback.fill(0, Math.round(rate * 0.30));
+    const speech = bandLimitedSignal(length, 0.035, 118);
+    const echo = playback.map((_, i) => 0.18 * (playback[i - delay] ?? 0));
+    const quiet = filteredCapture(rate, speech, null);
+    assert.deepEqual(quiet, speech);
+    assert.deepEqual(filteredCapture(rate, speech, playback), speech);
+    for (const [microphone, expected] of [[echo, null], [echo.map((x, i) => x + speech[i]), speech]]) {
+      const output = filteredCapture(rate, microphone, playback);
+      assert.equal(output.length, length);
+      const residual = output.reduce((sum, x, i) => sum + (x - (expected?.[i] ?? 0)) ** 2, 0);
+      const echoEnergy = echo.reduce((sum, x) => sum + x * x, 0);
+      assert.ok(residual < 0.18 * echoEnergy, `echo detected at ${rate} Hz and unrelated speech retained`);
+    }
+  }
+});
+
+await check("capture-worklet-registers-the-avip-processor", async () => {
+  const {processor, messages} = captureProcessor(16000, false);
+  const samples = Float32Array.from([0.1, 0.2, -0.1]);
+  processor.process([[samples]]);
+  assert.deepEqual(messages, [samples]);
   const voiceSource = readFileSync(new URL("./voice.js", import.meta.url), "utf8");
   assert.match(voiceSource, /from "\.\/avip-client\.js"/);
   assert.doesNotMatch(voiceSource, /new WebSocket/);

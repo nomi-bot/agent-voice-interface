@@ -84,8 +84,8 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event.kind, kind)
         return event
 
-    async def speak(self):
-        for chunk in [VOICE] * 6 + [SILENCE] * 27:
+    async def speak(self, voice=VOICE):
+        for chunk in [voice] * 6 + [SILENCE] * 27:
             await self.provider.send_audio(chunk)
         while True:
             event = await asyncio.wait_for(self.sent.get(), 2)
@@ -118,6 +118,16 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(audio.response_id, int)
         await self.emit(self.socket, "response.done", response={"id": "response-1", "status": "completed"})
         await self.event("turn_complete")
+
+    async def test_quiet_followup_after_a_completed_reply(self):
+        await self.speak()
+        await self.begin_output("first")
+        await self.emit(self.socket, "response.done", response={"id": "first", "status": "completed"})
+        await self.event("turn_complete")
+
+        quiet = (400).to_bytes(2, "little", signed=True) * 320
+        await self.speak(quiet)
+        self.assertEqual((await self.begin_output("second")).response_id, 2)
 
     async def test_tool_result_starts_one_spoken_continuation(self):
         tools = self.config["session"]["tools"]

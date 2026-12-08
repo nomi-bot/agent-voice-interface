@@ -26,7 +26,7 @@ _PREROLL = _RATE // 5
 _START = _RATE * 60 // 1000
 _END = _RATE // 2
 _MAX_TURN = 25 * _RATE
-_MIN_RMS = 500
+_MIN_RMS = 350
 _MAX_PENDING_TOOLS = 8
 _INSTRUCTIONS = (
     "Respond with function calls, and interleaved text and audio. "
