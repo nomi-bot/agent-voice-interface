@@ -364,6 +364,11 @@ main {
 .run-panel, .device-panel + .device-panel, .telemetry-panel { margin-top: 16px; }
 .section-intro { margin-top: 6px; max-width: 74ch; font-size: .88rem; color: var(--muted); }
 .section-intro + .section-intro { margin-top: 11px; }
+.grant-help { margin-top: 12px; max-width: 74ch; color: var(--muted); font-size: .88rem; line-height: 1.5; }
+.grant-help summary { width: fit-content; color: var(--ink); font-weight: 650; cursor: pointer; }
+.grant-help ol { margin: 8px 0; padding-left: 1.35rem; }
+.grant-help li + li { margin-top: 6px; }
+.grant-help code { overflow-wrap: anywhere; }
 .grant-row, .run-lookup { display: grid; gap: 12px; align-items: end; }
 .grant-row { grid-template-columns: minmax(0, 24rem) auto; justify-content: start; margin-top: 19px; }
 .run-lookup { grid-template-columns: minmax(0, 24rem) minmax(88px, 8rem); margin-top: 13px; }

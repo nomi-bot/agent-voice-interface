@@ -696,6 +696,24 @@ await check("queue-full-stays-open-and-later-audio-still-plays", async () => {
   }
 });
 
+await check("downlink-overflow-reports-truncated-playback-and-keeps-the-session-open", async () => {
+  const ctx = boot();
+  try {
+    await ctx.start;
+    ctx.client._push(JSON.stringify({
+      protocol: "avip/1",
+      type: "response.audio_truncated",
+    }));
+    pushDownlink(ctx.client);
+    await flush();
+    assert.ok(names(ctx.statuses).includes("playback-overflow"));
+    assert.equal(ctx.client.state, "open");
+    assert.equal(ctx.voice.stats.playbackFrames, 1);
+  } finally {
+    await ctx.voice.stop();
+  }
+});
+
 await check("audio-unavailable-releases-the-microphone", async () => {
   const ctx = boot({capabilities: {audio_input: false, audio_output: false}});
   try {

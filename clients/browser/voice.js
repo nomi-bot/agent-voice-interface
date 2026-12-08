@@ -749,6 +749,10 @@ export class BrowserVoice {
       }
       if (!this.running) return;
       try {
+        if (message?.protocol === "avip/1" && message.type === "response.audio_truncated") {
+          this.onStatus("playback-overflow");
+          continue;
+        }
         if (this.client.responseCancel && message?.protocol === "avip/1"
             && Number.isSafeInteger(message.response_id) && message.response_id >= 0) {
           if (message.type === "response.started") {

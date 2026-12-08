@@ -421,6 +421,13 @@ function onStatus(name) {
     case "avip-error":
       addEvent("Gateway reported a media error", "warning");
       break;
+    case "playback-overflow":
+      if (!notice && voice.client?.responseCancel) {
+        setNotice("Reply audio was cut short", "The gateway filled its audio buffer. Ask for a shorter reply.", "overflow");
+      } else {
+        addEvent("Reply audio was cut short", "warning");
+      }
+      break;
     case "playback-failed":
       setNotice("Speaker unavailable", "Check your browser’s audio output.", "speaker");
       break;
@@ -432,6 +439,7 @@ function onStatus(name) {
       addEvent("Speaker unmuted");
       break;
     case "playback-interrupted":
+      if (notice?.source === "overflow") notice = null;
       addEvent("Playback interrupted");
       break;
     case "ended":
@@ -474,7 +482,10 @@ async function startSession() {
     onStats() {
       if (voice !== session || session.activeResponseId === lastResponse) return;
       lastResponse = session.activeResponseId;
-      if (lastResponse !== null) addEvent("Agent response started");
+      if (lastResponse !== null) {
+        if (notice?.source === "overflow") notice = null;
+        addEvent("Agent response started");
+      }
       renderSession();
     },
     onMetric(name) {
@@ -506,6 +517,7 @@ async function startSession() {
             audio_input: true,
             audio_output: true,
             response_cancel: true,
+            playback_truncation_notice: true,
             voice_path_report: true,
             robot_actions: false,
             ...(tasksRequested ? {durable_runs: true} : {}),

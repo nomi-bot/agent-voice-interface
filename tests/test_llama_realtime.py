@@ -7,9 +7,13 @@ from unittest.mock import patch
 
 from websockets.asyncio.server import serve
 
+from avi.core.avip_session import AvipSession
+from avi.core.session import SessionLimits
 from avi.core.voice_delegation import DELEGATE_TOOL
 from avi.protocols.avip import Capabilities
+from avi.protocols.media import unpack_frame
 from avi.providers.mount import attach_voice, resolve_voice_mount
+from test_avip_live_mount import Gate, VirtualClock, _start, _uplink
 
 
 URL = "ws://127.0.0.1:8080/v1/realtime"
@@ -146,3 +150,65 @@ class WireTests(unittest.IsolatedAsyncioTestCase):
         await self.speak()
         next_audio = await self.begin_output("response-2")
         self.assertGreater(next_audio.response_id, audio.response_id)
+
+    async def test_new_speech_interrupts_audio_queued_after_generation_ends(self):
+        port = self.server.sockets[0].getsockname()[1]
+        mount = attach_voice(Capabilities(audio_input=True, audio_output=True),
+                             {"AVI_LLAMA_REALTIME_URL": f"ws://127.0.0.1:{port}/v1/realtime"})
+        clock = VirtualClock()
+        clock.advancing.clear()
+        transport = Gate()
+        session = AvipSession(transport, SessionLimits(), mount.capabilities, provider=mount.provider,
+                              monotonic=clock.monotonic, sleeper=clock.sleep)
+        task = asyncio.create_task(session.run())
+        sequence = 0
+
+        async def send_speech(chunks):
+            nonlocal sequence
+            for pcm in chunks:
+                await transport.inbox.put(("binary", _uplink(pcm, sequence, sequence * 20_000)))
+                sequence += 1
+
+        async def await_control(kind):
+            async with asyncio.timeout(1):
+                while True:
+                    event = await transport.next_item()
+                    if isinstance(event, dict):
+                        self.assertEqual(event["type"], kind)
+                        return event
+
+        async def await_request():
+            async with asyncio.timeout(1):
+                while (message := await self.sent.get())["type"] != "response.create":
+                    self.assertEqual(message["type"], "input_audio_buffer.append")
+
+        try:
+            start = _start()
+            start["capabilities"]["response_cancel"] = True
+            await transport.inbox.put(("text", start))
+            await await_control("session.ready")
+            socket = await self.upstream.get()
+            await self.next_sent("session.update")
+            await send_speech([VOICE] * 6 + [SILENCE] * 27)
+            await await_request()
+            await self.emit(socket, "response.created", response={"id": "first"})
+            await self.emit(socket, "response.output_audio.delta", response_id="first",
+                            delta=base64.b64encode(VOICE * 150).decode())
+            await self.emit(socket, "response.done", response={"id": "first", "status": "completed"})
+            await await_control("response.started")
+            await await_control("response.ended")
+
+            await send_speech([VOICE] * 3)
+            await await_control("response.interrupted")
+            await send_speech([VOICE] * 3 + [SILENCE] * 27)
+            await await_request()
+            await self.emit(socket, "response.created", response={"id": "second"})
+            await self.emit(socket, "response.output_audio.delta", response_id="second",
+                            delta=base64.b64encode(SILENCE * 3).decode())
+            await await_control("response.started")
+            clock.advancing.set()
+            frame = unpack_frame(await asyncio.wait_for(transport.next_item(), 1))
+            self.assertEqual(frame.payload, SILENCE)
+        finally:
+            await transport.inbox.put(None)
+            await task

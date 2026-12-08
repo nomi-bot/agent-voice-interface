@@ -30,7 +30,7 @@ from typing import NoReturn, Protocol
 from avi.telemetry import VoiceTelemetry
 
 from avi.core.durable_auth import AccessDenied, AuthenticatedConnection
-from avi.core.downlink import DownlinkPacer
+from avi.core.downlink import DownlinkPacer, MAX_BACKLOG_BYTES
 from avi.core.durable_controls import DurableControls
 from avi.core.events import VoiceEvent
 from avi.core.lifecycle import SessionCloseReason, VoiceSession, VoiceSessionState
@@ -167,6 +167,7 @@ class AvipSession:
                  telemetry_scenario: str = "gateway",
                  provider: VoiceProvider | None = None,
                  elicit: str | None = None,
+                 downlink_backlog_bytes: int = MAX_BACKLOG_BYTES,
                  voice_tools_factory: Callable[[str, AuthenticatedConnection | None, VoiceProvider], VoiceToolSession] | None = None,
                  monotonic: Callable[[], float] | None = None,
                  sleeper: Callable[[float], Awaitable[None]] | None = None):
@@ -174,6 +175,7 @@ class AvipSession:
         self.limits = limits
         self.available = replace(
             available, durable_runs=durable_controls is not None, voice_path_report=True,
+            playback_truncation_notice=provider is not None,
             response_cancel=isinstance(provider, TargetedResponseCancellation)
             and provider.capabilities.response_cancellation,
             durable_run_discovery=durable_controls is not None,
@@ -183,6 +185,7 @@ class AvipSession:
         self._active_response_id: int | None = None
         self.provider = provider
         self.elicit = elicit
+        self._downlink_backlog_bytes = downlink_backlog_bytes
         self._voice_tools_factory = voice_tools_factory
         self._voice_tools: VoiceToolSession | None = None
         self._turn_index = 0
@@ -283,6 +286,8 @@ class AvipSession:
             self._pacer = DownlinkPacer(
                 self._send_downlink_frame,
                 self._send,
+                backlog_limit_bytes=self._downlink_backlog_bytes,
+                report_truncation=self.negotiated.playback_truncation_notice,
                 monotonic=self._monotonic,
                 sleeper=self._sleeper,
             )
@@ -473,12 +478,14 @@ class AvipSession:
         if provider is None:
             raise _SessionEnd(_PROVIDER_CLOSE_CODE, _PROVIDER_CLOSE_REASON)
         try:
-            await provider.send_audio(payload)
+            interrupt_playback = await provider.send_audio(payload)
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.warning("voice provider rejected uplink")
             raise _SessionEnd(_PROVIDER_CLOSE_CODE, _PROVIDER_CLOSE_REASON) from None
+        if interrupt_playback and self._pacer is not None:
+            await self._pacer.interrupt_if_buffered()
 
     async def _elicit(self) -> None:
         """One server-side text turn. Not an AVIP message and not logged."""

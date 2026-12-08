@@ -236,6 +236,7 @@ async def avip_session(websocket: WebSocket):
             telemetry_path=voice.telemetry_path,
             telemetry_scenario=voice.telemetry_scenario,
             elicit=voice.elicit,
+            downlink_backlog_bytes=voice.downlink_backlog_bytes,
             durable_controls=controls,
             voice_tools_factory=voice_tools_factory,
         )

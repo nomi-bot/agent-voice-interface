@@ -148,11 +148,19 @@
 
           <section class="panel run-panel" id="runs" aria-labelledby="runs-heading" hidden>
             <h2 id="runs-heading">Local agent tasks</h2>
-            <p class="section-intro">Use an operator-issued grant to find or read a run. Re-enter your grant for each lookup.</p>
+            <p class="section-intro" id="grant-purpose">A local grant is a temporary AVI access token for agent tasks. AVI issues it separately from agent session IDs and task run IDs.</p>
+            <details class="grant-help">
+              <summary>How to get a local grant</summary>
+              <ol>
+                <li>On the machine running the AVI gateway, open <code>client.grant</code> in the gateway’s state directory. For the local voice demo, run <code>cat ~/avi-lfm3-demo/runtime/avi-state/client.grant</code> in that machine’s terminal.</li>
+                <li>Paste the token below. To delegate tasks by voice, check <strong>Enable agent tasks on my next voice session</strong>, then start a session.</li>
+              </ol>
+              <p>Treat the grant like a password. If you can’t access the file or the grant has expired, ask the gateway operator for a current grant.</p>
+            </details>
             <form id="run-form" autocomplete="off" novalidate>
               <div class="grant-row">
                 <label class="field">Local grant
-                  <input id="run-grant" type="password" spellcheck="false" autocomplete="off">
+                  <input id="run-grant" type="password" spellcheck="false" autocomplete="off" aria-describedby="grant-purpose">
                 </label>
                 <button id="run-recent" class="button secondary" type="button">Find my runs</button>
               </div>

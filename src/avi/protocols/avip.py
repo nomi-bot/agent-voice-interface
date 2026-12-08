@@ -74,6 +74,7 @@ class Capabilities:
     display: bool = False
     robot_actions: bool = False
     voice_path_report: bool = False
+    playback_truncation_notice: bool = False
     response_cancel: bool = False
     durable_runs: bool = False
     durable_run_discovery: bool = False
@@ -162,6 +163,7 @@ def negotiate_capabilities(requested: Capabilities, available: Capabilities) -> 
         accepted["voice_path_report"] = False
     if not accepted["audio_output"]:
         accepted["response_cancel"] = False
+        accepted["playback_truncation_notice"] = False
     if not accepted["durable_runs"]:
         accepted["durable_run_discovery"] = False
     return Capabilities(**accepted)
@@ -191,7 +193,8 @@ def session_ready(start: SessionStart, session_id: str, available: Capabilities)
     Callers must advertise actual enabled support, not planned capabilities.
     """
     capabilities = asdict(negotiate_capabilities(start.capabilities, available))
-    for extension in ("durable_runs", "durable_run_discovery", "response_cancel", "voice_path_report"):
+    for extension in ("durable_runs", "durable_run_discovery", "response_cancel",
+                      "voice_path_report", "playback_truncation_notice"):
         if not capabilities[extension]:
             del capabilities[extension]
     return {

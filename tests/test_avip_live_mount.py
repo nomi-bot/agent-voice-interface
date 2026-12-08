@@ -9,6 +9,7 @@ import copy
 import json
 import os
 from contextlib import contextmanager, suppress
+from functools import partial
 from pathlib import Path
 import socket
 import subprocess
@@ -483,6 +484,75 @@ class ProviderBridgeTests(unittest.IsolatedAsyncioTestCase):
             await transport.inbox.put(None)
             await task
 
+    async def test_llama_gateway_preserves_a_six_second_burst(self):
+        fake = FakeProvider()
+        clock = VirtualClock()
+        clock.advancing.clear()
+        payload = b"".join(bytes([chunk]) * 8_000 for chunk in range(24))
+        with (
+            patch.dict(os.environ, {"AVI_LLAMA_REALTIME_URL": "ws://127.0.0.1:8899/v1/realtime"}),
+            patch("avi.providers.llama_realtime.LlamaRealtimeProvider", return_value=fake),
+            patch("avi.main.AvipSession", partial(AvipSession, monotonic=clock.monotonic, sleeper=clock.sleep)),
+        ):
+            async with app.router.lifespan_context(app), connection() as (incoming, outgoing):
+                await outgoing.get()  # websocket.accept
+                await send(incoming, _start())
+                self.assertEqual(json.loads((await outgoing.get())["text"])["type"], "session.ready")
+                for offset in range(0, len(payload), 8_000):
+                    await fake.emit(VoiceEvent("audio", payload[offset:offset + 8_000]))
+                await fake.emit(VoiceEvent("tool_call", {"name": "avi_ack", "id": "after-burst"}))
+                await asyncio.wait_for(fake.wait_until(lambda: bool(fake.tool_results)), 1)
+                clock.advancing.set()
+
+                audio = bytearray()
+                with suppress(TimeoutError):
+                    async with asyncio.timeout(1):
+                        while len(audio) < len(payload):
+                            event = await outgoing.get()
+                            self.assertIn("bytes", event)
+                            audio.extend(unpack_frame(event["bytes"]).payload)
+                self.assertEqual(len(audio), len(payload))
+                self.assertEqual(bytes(audio), payload)
+
+    async def test_downlink_overflow_reports_once_and_keeps_only_the_contiguous_prefix(self):
+        fake = FakeProvider()
+        clock = VirtualClock()
+        clock.advancing.clear()
+        transport = TimedGate(clock)
+        task = asyncio.create_task(self._session(transport, fake, clock=clock).run())
+        prefix = b"\x11\x00" * (pacer_backlog_limit() // 2)
+        rejected = b"\x22\x00" * 320
+        next_turn = b"\x33\x00" * 320
+        try:
+            start = _start()
+            start["capabilities"]["playback_truncation_notice"] = True
+            ready = await self._ready(transport, start)
+            self.assertIs(ready["capabilities"]["playback_truncation_notice"], True)
+            await fake.emit(VoiceEvent("audio", prefix + rejected))
+            await fake.emit(VoiceEvent("tool_call", {"name": "avi_ack", "id": "after-overflow"}))
+            await asyncio.wait_for(fake.wait_until(lambda: bool(fake.tool_results)), 1)
+            self.assertEqual([event for event in transport.sent if isinstance(event, dict)
+                              and event["type"] == "response.audio_truncated"],
+                             [{"protocol": "avip/1", "type": "response.audio_truncated"}])
+            clock.advancing.set()
+            played = bytearray()
+            async with asyncio.timeout(1):
+                while len(played) < len(prefix):
+                    frame = await transport.next_item()
+                    if isinstance(frame, bytes):
+                        played.extend(unpack_frame(frame).payload)
+            self.assertEqual(bytes(played), prefix)
+
+            await fake.emit(VoiceEvent("audio", rejected))
+            await fake.emit(VoiceEvent("turn_complete"))
+            await fake.emit(VoiceEvent("audio", next_turn))
+            frame = await asyncio.wait_for(transport.next_item(), 1)
+            self.assertEqual(unpack_frame(frame).payload, next_turn)
+            self.assertEqual(_text_types(transport.sent).count("response.audio_truncated"), 1)
+        finally:
+            await transport.inbox.put(None)
+            await task
+
     async def test_silent_gap_does_not_dump_the_next_answer(self):
         fake = FakeProvider()
         clock = VirtualClock()
@@ -529,7 +599,8 @@ class ProviderBridgeTests(unittest.IsolatedAsyncioTestCase):
 
         async def send_json(message: dict) -> None:
             seen_control.append(message["type"])
-            interrupt_sent.set()
+            if message["type"] == "response.interrupted":
+                interrupt_sent.set()
 
         async def on_control(event: VoiceEvent) -> None:
             seen_control.append(event.kind)
