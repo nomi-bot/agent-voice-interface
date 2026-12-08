@@ -518,3 +518,7 @@ main {
   .context-link { grid-template-columns: auto minmax(0, 1fr) auto; }
   .context-link > .icon { display: block; }
 }
+
+.trusted-bar { margin: 0 0 18px; flex-wrap: wrap; gap: 10px; }
+.trusted-bar > span { color: var(--muted); flex: 1 1 240px; font-size: .82rem; }
+.trusted-bar button { border: 0; background: transparent; cursor: pointer; }

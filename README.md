@@ -25,7 +25,7 @@ The original Apache-2.0 LICENSE is preserved.
 The gateway mounts local LFM3 or Gemini Live on `/ws/avip` when configured.
 The browser captures microphone audio and plays 16 kHz downlink PCM. The local
 Hermes launcher enables authenticated, read-only task delegation and retained
-results for the LFM3 provider.
+results for LFM3 and Gemini Live.
 The default install has no Google SDK. The optional `gemini-live` extra pins
 `google-genai==2.34.0` for the adapter and the compatibility smoke in
 [ADR-011](docs/adr/011-gemini-live-compatibility.md). Both read `GEMINI_API_KEY`
@@ -88,8 +88,10 @@ up to 16 recent IDs. Choose one, paste the grant again and use **Read result**
 or **Replay updates**. These operations work without a microphone or Gemini.
 An empty list is expected before the first task.
 
-For voice delegation, configure the [local LFM3 provider]
-(docs/providers/llama-realtime.md) before starting the launcher. Paste
+For voice delegation, configure [local LFM3](docs/providers/llama-realtime.md)
+or [Gemini Live](docs/providers/gemini-live.md#tools) before starting the launcher.
+Gemini Live sends microphone audio and authorized tool responses to Google.
+Paste
 the grant, select **Enable agent tasks on my next voice session**, then choose
 **Start session** in **Session**. The example authorizes exactly `Summarize the greeting.`
 including capitalization and punctuation. The tool argument must match that
@@ -113,8 +115,9 @@ existing AVIP voice path. See [local model setup and Hermes delegation](docs/pro
 
 `GeminiLiveProvider` speaks the existing port: 16 kHz uplink, 24 kHz downlink
 resampled to 16 kHz with a streaming converter, bounded queues, and
-`close` on connect failure, `GoAway`, and cancel. It declares one tool,
-`avi_ack`, with explicit `BLOCKING` or `NON_BLOCKING` behavior. `/ws/avip`
+`close` on connect failure, `GoAway`, and cancel. Voice-only sessions declare
+`avi_ack`. Sessions with the durable run service and negotiated task support
+declare tools to submit a read-only task and retrieve its result. `/ws/avip`
 opens that session when `GEMINI_API_KEY` and `GEMINI_LIVE_MODEL` are both set.
 `GET /health` reports `voice` as `live`, `mock`, or `not_configured`.
 Details, the microphone soak, and the deferred list are in

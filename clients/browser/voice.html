@@ -45,11 +45,16 @@
           <div class="page-heading">
             <div>
               <h1 id="session-heading" tabindex="-1">Voice session</h1>
-              <p>Connect to AVI using this browser’s microphone and speaker.</p>
+              <p id="session-intro">Connect to AVI using this browser’s microphone and speaker.</p>
             </div>
             <span class="label-chip" id="session-path">Checking voice path</span>
           </div>
 
+          <div class="delegation-option trusted-bar" id="trusted-bar" hidden>
+            <label><input id="trusted-enabled" type="checkbox" checked autocomplete="off"> <span id="paired-agent">Agent</span> · Trusted text</label>
+            <span id="trusted-status" role="status"></span>
+            <button class="text-link" type="button" id="unpair">Disconnect</button>
+          </div>
           <div class="session-grid">
             <section class="voice-console" aria-labelledby="channel-heading">
               <div class="voice-stage" id="status-panel" data-state="idle">
@@ -159,7 +164,7 @@
             </details>
             <form id="run-form" autocomplete="off" novalidate>
               <div class="grant-row">
-                <label class="field">Local grant
+                <label class="field" id="grant-field">Local grant
                   <input id="run-grant" type="password" spellcheck="false" autocomplete="off" aria-describedby="grant-purpose">
                 </label>
                 <button id="run-recent" class="button secondary" type="button">Find my runs</button>

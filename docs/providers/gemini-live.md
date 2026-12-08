@@ -3,8 +3,8 @@
 `avi.providers.gemini_live.GeminiLiveProvider` implements the existing
 `VoiceProvider` port. `/ws/avip` constructs it when `GEMINI_API_KEY` and
 `GEMINI_LIVE_MODEL` are both set. Uplink PCM goes to `send_audio`. Downlink
-frames are the provider's 16 kHz audio. `turn_complete` and `tool_call` stay inside the gateway. A tool call is
-answered with an empty `tool_result` and does not run a device action.
+frames are the provider's 16 kHz audio. `turn_complete` and `tool_call` stay
+inside the gateway. The gateway routes [authorized tasks](#tools) to Hermes.
 `interrupted` becomes one versioned AVIP message,
 `response.interrupted`, naming the playback generation to flush. Audio after
 that message is the next generation. The gateway buffers up to three seconds
@@ -110,13 +110,23 @@ clock is unchanged.
 
 ## Tools
 
-Every provider session declares one function, `avi_ack`. It takes an empty
+A voice-only session declares one function, `avi_ack`. It takes an empty
 object and does not control a device. `behavior` is set explicitly to
 `BLOCKING` or `NON_BLOCKING`. The default is `NON_BLOCKING`, which the 3.8 Live
 model page describes as the default and which extended thinking requires.
 `BLOCKING` remains available for a caller that selects a synchronous model.
 Omitted behavior is not used, because ADR-011 records that the model page and
-the tools guide disagree about the default.
+the tools guide disagree about the default for this handshake.
+
+When the gateway has a durable runtime and the client negotiates
+`durable_runs`, Gemini receives two synchronous functions instead. The
+gateway checks the connection grant and the exact query allowlist before
+`avi_delegate_read_only` submits a task. Its receipt contains an AVI run ID.
+Gemini calls `avi_read_run_result` with that ID to get the answer. Each lookup
+can wait up to 35 seconds for background reconciliation while audio continues.
+A pending status does not guarantee a later spoken update. Task results sent
+to Google are limited to 1,024 characters. Use a dedicated read-only profile
+and approve only content suitable for this cloud session.
 
 `tool_result` sends `send_tool_response`. For `NON_BLOCKING`, the SDK field
 `FunctionResponse.scheduling` is `WHEN_IDLE`. For `BLOCKING`, scheduling is
@@ -297,3 +307,37 @@ python -m unittest tests.test_gemini_live_provider.ProviderContractTests.test_li
   `path` to `provider` and `scenario` to `gemini-live`. The report still has
   no PCM, key, or resumption handle. The browser page still records the same
   local timing names, plus `skippedMediaUs` for dropped uplink audio.
+
+### Trusted text on a paired browser
+
+Use a dedicated Hermes profile with `platform_toolsets.api_server: []`, no
+MCP servers and no ambient capabilities. The gateway checks that configuration
+and the authenticated `/v1/toolsets` response at startup and before each
+submission. This is a deployment check. The Hermes instance itself must
+enforce the tool restrictions, including any profile-specific overrides.
+Use the same profile for the config path, loopback API and bearer credential.
+
+With the `gemini-live` and `hermes` extras installed, set `GEMINI_API_KEY`,
+`GEMINI_LIVE_MODEL` and `HERMES_API_KEY` in the gateway environment. Unset
+local voice overrides. Start a dedicated gateway with its own state directory.
+
+```sh
+python -m avi.local_gateway --state-dir ~/.avi-trusted --owner local \
+  --hermes-origin http://127.0.0.1:18642 --backend-scope trusted-text-v1 \
+  --trusted-text-profile ~/.hermes/profiles/voice/config.yaml --grant-seconds 43200
+```
+
+As the owner, launch the paired tab on the gateway machine with
+`python -m avi.pairing ~/.avi-trusted`. The launcher writes a private digest
+and opens a one-use URL fragment that expires in 90 seconds. The browser
+removes the fragment, then exchanges the challenge for a grant scoped to
+that tab's task history. The grant stays in memory for up to 12 hours.
+A reload, new tab, expiry or gateway restart requires another launch.
+
+**Trusted text** lets the voice model delegate arbitrary text without a prompt.
+Google receives audio and authorized task results. Anyone speaking near the
+microphone can request text tasks during a paired session. Disable the checkbox
+before starting for voice only. End the session and select **Disconnect** to
+revoke the grant. Already submitted tasks may still finish. A manually opened
+workspace has no automatic delegation. The existing exact-query mode remains
+separate and cannot be combined with trusted text.

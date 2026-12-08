@@ -11,11 +11,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 from avi.agents.mock import MockAgentAdapter
 from avi.core.avip_session import AvipSession
 from avi.core.session import ControlSession, SessionLimits
+from avi.core.durable_auth import AccessDenied
 from avi.core.durable_controls import DurableControls
 from avi.core.durable_store import AdmissionsClosed, RunConflict
 from avi.core.lifecycle import VoiceSessionState
@@ -125,12 +126,52 @@ AVIP_CAPABILITIES = Capabilities()
 async def health(request: Request):
     """Report the voice path this process will mount. No key and no model id."""
     mount = resolve_voice_mount()
+    details = {}
+    if getattr(request.app.state, "pairing", None):
+        details.update(trusted_text=True, agent_label="Hermes")
+        if mount.mode == "live" and not os.getenv("AVI_LLAMA_REALTIME_URL", "").strip():
+            details["provider"] = "Google Gemini Live"
+            version = os.getenv("GEMINI_LIVE_MODEL", "").split("-")
+            if len(version) == 3 and version[0] == "gemini" and version[2] == "live" and version[1].isdigit():
+                details["provider"] = f"Google Gemini {version[1]} Live"
     return {
         "status": "ok",
         "voice": mount.mode,
         "voice_reason": mount.reason,
         "agent": "durable" if getattr(request.app.state, "durable_runtime", None) else "mock",
+        **details,
     }
+
+
+def _pairing(request: Request):
+    pairing = getattr(request.app.state, "pairing", None)
+    if (not pairing or request.headers.get("host") != "127.0.0.1:8000"
+            or request.headers.get("origin") != "http://127.0.0.1:8000"
+            or request.headers.get("sec-fetch-site", "same-origin") != "same-origin"):
+        raise HTTPException(403)
+    return pairing, request.headers.get("x-avi-pair", "")
+
+
+@app.post("/voice/pair")
+async def pair_browser(request: Request):
+    pairing, code = _pairing(request)
+    try:
+        token = pairing.redeem(code)
+    except AccessDenied:
+        raise HTTPException(403) from None
+    return JSONResponse({"token": token, "expires_in": pairing.lifetime}, headers=_VOICE_HEADERS)
+
+
+@app.post("/voice/unpair")
+async def unpair_browser(request: Request):
+    pairing, token = _pairing(request)
+    try:
+        if not pairing.credentials.trusted_text(pairing.credentials.authenticate(token)):
+            raise AccessDenied()
+        pairing.credentials.revoke(token)
+    except AccessDenied:
+        raise HTTPException(403) from None
+    return Response(status_code=204)
 
 
 @app.get("/voice")
@@ -220,12 +261,16 @@ async def avip_session(websocket: WebSocket):
         if runtime is not None:
             controls = DurableControls(runtime.runs, runtime.credentials, approve_query=runtime.approve_query)
 
+            approve_voice = (runtime.approve_voice if getattr(websocket.app.state, "pairing", None)
+                             else runtime.approve_query)
+
             def voice_tools_factory(session_id, connection, provider):
                 return VoiceToolSession(
                     session_id=session_id, connection=connection, provider=provider,
-                    runs=runtime.runs, approve_query=runtime.approve_query, journal=runtime.journal,
+                    runs=runtime.runs, approve_query=approve_voice, journal=runtime.journal,
                     run_conflict=RunConflict, admissions_closed=AdmissionsClosed,
                     authorize_reply=runtime.credentials.require,
+                    result_wait_seconds=getattr(provider, "result_wait_seconds", 0),
                 )
 
         session = AvipSession(

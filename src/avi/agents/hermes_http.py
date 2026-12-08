@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from pathlib import Path
 import re
 from ipaddress import ip_address
 from urllib.parse import urlsplit
@@ -47,7 +48,9 @@ class HermesHttpTransport:
         api_key: str,
         *,
         transport: httpx.AsyncBaseTransport | None = None,
+        text_profile: Path | None = None,
     ):
+        self._text_profile = text_profile
         origin = _loopback_origin(base_url)
         if not api_key or any(not 33 <= ord(char) <= 126 for char in api_key):
             raise ValueError("Hermes requires a server bearer credential")
@@ -59,6 +62,27 @@ class HermesHttpTransport:
             timeout=5,
             transport=transport,
         )
+
+    async def check_text_profile(self) -> None:
+        """Require a dedicated, tool-free profile. The API omits default MCP servers."""
+        if self._text_profile is None:
+            return
+        import yaml
+
+        try:
+            config = yaml.safe_load(self._text_profile.read_text())
+            if (config.get("platform_toolsets", {}).get("api_server") != []
+                    or config.get("mcp_servers")):
+                raise HermesError(HermesErrorCode.APPROVAL_DENIED)
+            payload = await self._json("GET", "/v1/toolsets", expected=200)
+            tools = payload.get("data")
+            if (payload.get("object") != "list" or payload.get("platform") != "api_server"
+                    or not isinstance(tools, list) or not tools
+                    or not all(isinstance(row, dict) and row.get("name")
+                               and row.get("enabled") is False for row in tools)):
+                raise HermesError(HermesErrorCode.APPROVAL_DENIED)
+        except (AttributeError, OSError, ValueError, yaml.YAMLError, httpx.HTTPError, HermesError):
+            raise HermesError(HermesErrorCode.APPROVAL_DENIED) from None
 
     async def submit(
         self, task: HermesTask, context: HermesExecutionContext, correlation_id: str,
@@ -72,6 +96,7 @@ class HermesHttpTransport:
             or len(query) > 4096
         ):
             raise HermesError(HermesErrorCode.INVALID_REQUEST)
+        await self.check_text_profile()
         payload = await self._json(
             "POST", "/v1/runs", expected=202, body={"input": query},
             headers={"Idempotency-Key": correlation_id},

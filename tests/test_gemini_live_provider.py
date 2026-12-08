@@ -654,6 +654,22 @@ class ProviderContractTests(unittest.IsolatedAsyncioTestCase):
         await provider.close()
         self.assertIsNone(await anext(consumer, None))
 
+    async def test_delegation_only_on_negotiated_sessions(self):
+        provider = _provider(FakeSession())
+        provider.enable_delegation_tools()
+        config = provider.connect_config()
+        self.assertEqual([d.name for d in config.tools[0].function_declarations],
+                         ["avi_delegate_read_only", "avi_read_run_result"])
+        self.assertEqual([d.parameters.required for d in config.tools[0].function_declarations],
+                         [["query"], ["run_id"]])
+        self.assertEqual(provider.tool_behavior, "BLOCKING")
+        await provider.start()
+        self.addAsyncCleanup(provider.close)
+        with self.assertRaises(RuntimeError):
+            provider.enable_delegation_tools()
+        plain = _provider(FakeSession()).connect_config()
+        self.assertEqual([d.name for d in plain.tools[0].function_declarations], ["avi_ack"])
+
     def test_live_config_sets_behavior_and_leaves_resumption_unset(self):
         from google.genai import types
 

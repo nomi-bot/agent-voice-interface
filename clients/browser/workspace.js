@@ -19,7 +19,53 @@ const allowed = secure.ok && developmentGatewayOrigin(location);
 const localTasks = location.origin === "http://127.0.0.1:8000";
 const socketUrl = `ws://${location.host}/ws/avip`;
 const deviceId = `browser-${globalThis.crypto?.randomUUID?.() ?? Date.now()}`;
-const runs = createRunPanel({socketUrl, onVoiceOptionChanged: renderSession});
+let pairedGrant = null;
+let pairMessage = "";
+const trusted = byId("trusted-enabled");
+const runs = createRunPanel({socketUrl, onVoiceOptionChanged: renderSession, paired: () => pairedGrant});
+
+async function pairFromLauncher() {
+  if (!location.hash.startsWith("#pair=")) return;
+  const code = location.hash.slice(6);
+  history.replaceState(null, "", location.pathname);
+  if (!localTasks || !/^[A-Za-z0-9_-]{43}$/.test(code)) return;
+  try {
+    const response = await fetch("/voice/pair", {
+      method: "POST", headers: {"X-AVI-Pair": code}, signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) throw new Error("Pairing refused");
+    const {token, expires_in} = await response.json();
+    pairedGrant = token;
+    setTimeout(() => {
+      if (pairedGrant) forgetPair("Pairing expired. Reopen the desktop launcher.");
+    }, expires_in * 1000);
+  } catch {
+    pairMessage = "Pairing failed. Reopen the desktop launcher.";
+  }
+}
+
+function forgetPair(message) {
+  pairedGrant = null;
+  pairMessage = message;
+  taskAuthorized = false;
+  runs.clearCredential();
+  renderGateway();
+}
+
+byId("unpair").addEventListener("click", async () => {
+  if (!pairedGrant) return;
+  try {
+    const response = await fetch("/voice/unpair", {
+      method: "POST", headers: {"X-AVI-Pair": pairedGrant}, signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok && response.status !== 403) throw new Error("Disconnect failed");
+    location.replace("/voice");
+  } catch {
+    setNotice("Disconnect failed", "Check the gateway and retry.");
+    renderSession();
+  }
+});
+trusted.addEventListener("change", renderSession);
 const timeLabel = new Intl.DateTimeFormat(undefined, {hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23"});
 const meter = {input: 0, output: 0};
 const signal = Array.from({length: 63}, () => ({input: 0, output: 0}));
@@ -190,6 +236,11 @@ function renderSession() {
     canUseMicrophone && !voice.microphoneMuted);
   routeValue("route-output", canUseSpeaker ? (voice.playbackHalted ? "Muted" : "Enabled") : "Standby",
     canUseSpeaker && !voice.playbackHalted);
+  trusted.disabled = showEnd;
+  byId("unpair").disabled = showEnd;
+  updateText(byId("trusted-status"), trusted.checked
+    ? "Text tasks run without prompts in this tab. External tools are off."
+    : "Voice only. New tasks are off.");
   routeValue("route-tasks", live && taskAuthorized ? "Authorized" : runs.voiceRequested ? "Next session" : "Off",
     live && taskAuthorized);
   if (live && !voice.captureLive) pill("browser-device-state", "Microphone unavailable", "warning");
@@ -283,6 +334,13 @@ async function getJson(path) {
 }
 
 function renderGateway() {
+  updateText(byId("paired-agent"), health?.agent_label || "Agent");
+  byId("trusted-bar").hidden = !pairedGrant;
+  updateText(byId("session-heading"), health?.provider || "Voice session");
+  updateText(byId("session-intro"), pairMessage || (health?.provider
+    ? (pairedGrant ? "Google processes voice and delegated results. Your microphone starts when you connect."
+      : "Google processes voice. Open AVI Gemini.command to pair your agent.")
+    : "Connect to AVI using this browser’s microphone and speaker."));
   const mode = health?.voice;
   const configured = health?.agent === "durable";
   const path = voiceModes[mode]?.name ?? (healthChecked ? "Gateway unavailable" : "Checking voice path");
@@ -457,7 +515,7 @@ async function startSession() {
   if (start.disabled) return;
   let attempt;
   try {
-    attempt = {grant: runs.takeVoiceGrant()};
+    attempt = {grant: pairedGrant ? (trusted.checked ? pairedGrant : null) : runs.takeVoiceGrant()};
   } catch {
     setNotice("Local grant needed", "Enter the local grant under Agents to enable tasks for this session.");
     renderSession();
@@ -544,6 +602,7 @@ async function startSession() {
   } catch (error) {
     if (voice !== session || ending || finished) return;
     if (error?.code === "task_authorization_failed") {
+      if (pairedGrant) forgetPair("Pairing expired. Reopen the desktop launcher.");
       setNotice("Task authorization failed", "Enter a current local grant in Agents and start the session again.");
     } else if (!notice) {
       setNotice("Voice session could not open", "Check the gateway and microphone, then start the session again.");
@@ -634,6 +693,7 @@ for (const name of VOICE_METRICS) {
   metrics.append(row);
 }
 
+await pairFromLauncher();
 if (allowed) updateText(byId("gateway-address"), location.host);
 else healthChecked = true;
 changeView();

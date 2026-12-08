@@ -135,6 +135,17 @@ class DelegationTests(unittest.IsolatedAsyncioTestCase):
                          ("read_only", {"query": "Summarize the public project overview"}))
         self.assertEqual(self.provider.replies, [("call-1", {"output": {"status": "submitted", "run_id": "run-1"}})])
 
+    async def test_result_wait_returns_completion_without_another_submission(self):
+        self.runs.owners["run-1"] = "alice"
+        self.runs.results["run-1"] = RetainedResult(Snapshot("run-1"), None, False)
+        router = self.session(result_wait_seconds=1)
+        pending = start(router, tool("lookup", self.api.RESULT_TOOL, run_id="run-1"))
+        await asyncio.sleep(0.05)
+        self.runs.complete("run-1", "海风")
+        await pending
+        self.assertEqual(self.provider.replies[0][1]["output"]["result"], "海风")
+        self.assertFalse(self.runs.submissions)
+
     async def test_same_call_is_not_dispatched_or_replied_twice(self):
         event = tool("call-1", self.api.DELEGATE_TOOL, query="Read an overview")
         self.runs.release_dispatch.clear()

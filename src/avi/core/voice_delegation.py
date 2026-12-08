@@ -99,6 +99,7 @@ class VoiceToolSession[Connection]:
         admissions_closed: type[Exception],
         authorize_reply: Callable[[Connection | None, RunPermission], object] | None = None,
         operation_timeout: float = 8,
+        result_wait_seconds: float = 0,
         max_pending_calls: int = 16,
     ):
         if not _identifier(session_id):
@@ -117,6 +118,9 @@ class VoiceToolSession[Connection]:
         self._run_conflict = run_conflict
         self._admissions_closed = admissions_closed
         self._timeout = operation_timeout
+        if not isfinite(result_wait_seconds) or result_wait_seconds < 0:
+            raise ValueError("Result wait must be finite and nonnegative")
+        self._result_wait = result_wait_seconds
         self._max_pending_calls = max_pending_calls
         self._active: dict[str, _Pending] = {}
         self._closed = False
@@ -244,7 +248,8 @@ class VoiceToolSession[Connection]:
         if connection is None:
             return _error("access_denied"), None
         try:
-            async with asyncio.timeout(self._timeout):
+            wait = self._result_wait if inputs.name == RESULT_TOOL else 0
+            async with asyncio.timeout(self._timeout + wait):
                 if inputs.name == DELEGATE_TOOL:
                     if not self._approve_query(connection, inputs.value):
                         return _error("approval_denied"), None
@@ -252,7 +257,21 @@ class VoiceToolSession[Connection]:
                         connection, call.request_id, READ_ONLY, {"query": inputs.value},
                     )
                     return _status(snapshot), snapshot.run_id
+                # A blocking Live function can wait for the gateway's background
+                # reconciliation without holding the audio pump or resubmitting.
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + wait
                 result = await self._runs.result(connection, inputs.value)
+                while result.status.state in (
+                    AgentRunState.SUBMITTED, AgentRunState.QUEUED, AgentRunState.RUNNING,
+                ):
+                    remaining = deadline - loop.time()
+                    if remaining <= 0 or self._expired(call):
+                        break
+                    await asyncio.sleep(min(0.25, remaining))
+                    if self._expired(call):
+                        break
+                    result = await self._runs.result(connection, inputs.value)
                 return _result(result), result.status.run_id
         except PermissionError:
             return _error("access_denied"), None

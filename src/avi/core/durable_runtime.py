@@ -16,6 +16,9 @@ class DurableRuntime:
     cutover: LegacyCutover
     approved_queries: frozenset[str]
 
+    def approve_voice(self, connection: AuthenticatedConnection, query: str) -> bool:
+        return self.credentials.trusted_text(connection) or self.approve_query(connection, query)
+
     def approve_query(self, connection: AuthenticatedConnection, query: str) -> bool:
         self.credentials.require(connection, RunPermission.SUBMIT)
         return query in self.approved_queries

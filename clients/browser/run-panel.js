@@ -28,7 +28,7 @@ function renderResult(result) {
   return [heading, paragraph(message)];
 }
 
-export function createRunPanel({socketUrl, onVoiceOptionChanged}) {
+export function createRunPanel({socketUrl, onVoiceOptionChanged, paired = () => null}) {
   const panel = document.getElementById("runs");
   const option = document.getElementById("delegation-option");
   const choice = document.getElementById("voice-tasks");
@@ -96,7 +96,7 @@ export function createRunPanel({socketUrl, onVoiceOptionChanged}) {
     resetOutput();
     const id = runId.value.trim();
     const cursor = cursorInput.valueAsNumber;
-    let grant = takeGrant();
+    let grant = paired() || takeGrant();
     if (operation !== "recent" && !RUN_ID.test(id)) {
       message("Enter a valid run ID or choose a recent run.", true);
       runId.focus();
@@ -136,7 +136,8 @@ export function createRunPanel({socketUrl, onVoiceOptionChanged}) {
           ...runs.map((run) => new Option(`${label(run.state)} · ${run.run_id}`, run.run_id)),
         );
         recentField.hidden = !runs.length;
-        message(runs.length ? "Choose a run and enter your grant again to read it." : "No recent runs for this grant.");
+        message(runs.length ? (paired() ? "Choose a run to read it." : "Choose a run and enter your grant again to read it.")
+          : "No recent runs for this grant.");
       } else if (operation === "attach") {
         showReplay(await client.readRun(id, cursor));
       } else {
@@ -183,11 +184,14 @@ export function createRunPanel({socketUrl, onVoiceOptionChanged}) {
       }
       if (!canDelegate) choice.checked = false;
       panel.hidden = !available;
-      option.hidden = !canDelegate;
+      option.hidden = !canDelegate || Boolean(paired());
+      document.getElementById("grant-field").hidden = Boolean(paired());
+      document.querySelector(".grant-help").hidden = Boolean(paired());
+      document.getElementById("grant-purpose").hidden = Boolean(paired());
     },
 
     get voiceRequested() {
-      return !option.hidden && choice.checked;
+      return paired() ? document.getElementById("trusted-enabled").checked : !option.hidden && choice.checked;
     },
 
     takeVoiceGrant() {

@@ -40,6 +40,7 @@ class _Grant:
     owner: str
     permissions: frozenset[RunPermission]
     expires_at: float
+    trusted_text: bool
 
 
 class LoopbackCredentials:
@@ -55,7 +56,7 @@ class LoopbackCredentials:
         self._lock = Lock()
 
     def issue(
-        self, owner: str, permissions: Iterable[RunPermission], *, lifetime: float = 900,
+        self, owner: str, permissions: Iterable[RunPermission], *, lifetime: float = 900, trusted_text: bool = False,
     ) -> str:
         if not isinstance(owner, str) or _PRINCIPAL_ID.fullmatch(owner) is None:
             raise ValueError("Invalid principal ID")
@@ -69,7 +70,7 @@ class LoopbackCredentials:
             self._grants = {
                 key: grant for key, grant in self._grants.items() if grant.expires_at > now
             }
-            self._grants[digest] = _Grant(owner, granted, now + lifetime)
+            self._grants[digest] = _Grant(owner, granted, now + lifetime, trusted_text)
         return token
 
     def revoke(self, token: str) -> None:
@@ -94,6 +95,12 @@ class LoopbackCredentials:
             if any(permission not in grant.permissions for permission in permissions):
                 raise AccessDenied()
             return grant.owner
+
+    def trusted_text(self, connection: AuthenticatedConnection) -> bool:
+        self.require(connection, RunPermission.SUBMIT)
+        with self._lock:
+            grant = self._grants.get(connection._token_digest)
+            return bool(grant and grant.trusted_text and grant.expires_at > self._clock())
 
     @staticmethod
     def _digest(token: str) -> bytes:
