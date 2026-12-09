@@ -64,27 +64,29 @@ class RateConverter {
     }
     this.fromRate = fromRate;
     this.toRate = toRate;
-    this.step = fromRate / toRate;
     this.input = new Float32Array(0);
-    this.pos = 0;
+    // Position in units of 1/toRate input samples, exact for integer Hz.
+    this.phase = 0;
   }
 
   push(samples) {
     const chunk = asFloat32(samples);
     this.input = concatFloat(this.input, chunk);
     const produced = [];
-    while (this.pos + 1 < this.input.length) {
-      const index = Math.floor(this.pos);
-      const fraction = this.pos - index;
+    while (this.phase < (this.input.length - 1) * this.toRate) {
+      const index = Math.floor(this.phase / this.toRate);
+      const fraction = (this.phase % this.toRate) / this.toRate;
       const a = this.input[index];
       const b = this.input[index + 1];
       produced.push(a + (b - a) * fraction);
-      this.pos += this.step;
+      this.phase += this.fromRate;
     }
-    const drop = Math.floor(this.pos);
+    // A downsampling step can cross the block end. Keep the overshoot
+    // so the next block starts at the correct offset.
+    const drop = Math.min(this.input.length, Math.floor(this.phase / this.toRate));
     if (drop > 0) {
       this.input = this.input.subarray(drop);
-      this.pos -= drop;
+      this.phase -= drop * this.toRate;
     }
     return Float32Array.from(produced);
   }
