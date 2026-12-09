@@ -9,7 +9,7 @@ python -m pip install -e '.[dev,gemini-live,hermes]'
 python -m unittest discover -s tests -p 'test_paired_duplex_qualification.py' -v
 ```
 
-Expect four passes and one skipped loopback preflight. The test uses temporary
+Expect five passes and one skipped loopback preflight. The test uses temporary
 pairing state and SQLite databases. It serves `/voice` in process, redeems
 a one-use challenge at `/voice/pair`, and drives the browser's AVIP messages
 through `/ws/avip`. No microphone, model account or running server is needed.
@@ -35,6 +35,37 @@ and Hermes HTTP fixtures are independent. A future self-hosted voice adapter
 can reuse the executor checks, and a robot client can exercise the same AVIP
 media and controls. The path uses native audio throughout, without ASR/TTS.
 
+## Inspect simulated timings
+
+Run the same offline qualification with one JSON line on stdout after the
+paired scenario succeeds. The paused-clock regression runs separately and
+never prints its injected durations.
+
+```sh
+AVI_PAIRED_TIMINGS=1 python -m unittest discover -s tests -p 'test_paired_duplex_qualification.py' -v
+```
+
+The `paired-duplex-simulated` report contains only the scenario label,
+`flushedFrames` and six `intervalsMs` readings on the headless
+[telemetry session clock](voice-telemetry.md#clocks).
+
+| Reading | Start → end |
+| --- | --- |
+| `startToReady` | Send AVIP session start → receive ready, before grant authentication |
+| `openingUplinkToFirstEnqueue` | Send the opening marker → accept the first reply in the playback queue |
+| `bargeInUplinkToFlush` | Send overlapping input → apply the matching interruption and empty the queue |
+| `hermesDelegateToReceipt` | Issue the delegate tool call → receive its run receipt |
+| `hermesReadToResult` | Issue the result tool call → receive the completed answer |
+| `resultAudioPushToEnqueue` | Inject the new result audio → accept it in the next playback generation |
+
+These intervals include local scheduling and fixture work. The tool readings
+include AVI processing and may include polling. Replay and reconnect have
+separate assertions. The paused clock adds 30 s and 12 s at the two tool
+responses and checks that neither wait enters the voice readings. The queue
+must be empty after the flush and contain only the new marker after playback
+resumes. Actual connection setup, speech end, first audible sound and acoustic
+cutoff remain unmeasured.
+
 ## Optional local preflight
 
 Run only on the gateway Mac with the [paired profile](providers/gemini-live.md#trusted-text-on-a-paired-browser)
@@ -53,7 +84,7 @@ AVI_PAIRED_PREFLIGHT=1 python -m unittest discover -s tests -p 'test_paired_dupl
 
 A failed subtest names the missing signal. A successful preflight leaves
 end-to-end status **unverified**. The probes open no model session, redeem
-no challenge and submit no task.
+no challenge and submit no task. Preflight provides no timing evidence.
 
 ## Separate device trial with live-use authorization
 
@@ -61,11 +92,13 @@ Google receives microphone audio and delegated results. Use an isolated,
 tool-free Hermes profile and a fresh paired tab. Keep keys, grants, run IDs,
 pairing links, audio and transcripts out of the report.
 
-1. Enable **Trusted text** and choose **Start session**. Ask in English,
+1. Enable **Trusted text** and choose **Start session**. Observe readiness,
+   then listen for the first audible reply to this English request,
    “Count slowly from one to ten.” While hearing the count, interrupt with
    “Stop counting. Ask Hermes what color the sky is in the phrase ‘a blue
    sky’. Read its one-word answer aloud.” Keep the mic open throughout.
-2. Confirm the count stops promptly without stale playback and listen for
+2. Note when the count stops and whether it resumes unexpectedly. Track
+   the wait for Hermes separately from the first reply. Listen for
    “Blue” in English. Check the backend dispatch count for this trial.
    Require one accepted task and a completed answer matching what was heard.
 3. End the session. In the same tab, use **Find my runs** and **Read result**.

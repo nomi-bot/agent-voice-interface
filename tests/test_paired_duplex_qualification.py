@@ -20,6 +20,7 @@ from avi.local_gateway import open_runtime
 from avi.main import app
 from avi.pairing import Pairing, create_code
 from avi.protocols.media import Direction, unpack_frame
+from avi.telemetry import VoiceTelemetry
 from avip_client.playback import PlaybackBuffer
 from test_avip_live_mount import _start, _uplink
 from test_avip_websocket import connection, reply, send, send_frame
@@ -84,6 +85,10 @@ class PairedDuplexQualification(unittest.IsolatedAsyncioTestCase):
             "GEMINI_API_KEY": "offline-fixture", "GEMINI_LIVE_MODEL": "fixture-model",
             "AVI_LLAMA_REALTIME_URL": "", "AVIP_LIVE_ELICIT": "", "AVIP_MOCK_MEDIA": "",
         }))
+        self.timing = VoiceTelemetry(
+            client="headless", path="provider", scenario="paired-duplex-simulated",
+        )
+        self.intervals = {}
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         profile = directory / "config.yaml"
         profile.write_text("platform_toolsets: {api_server: []}")
@@ -109,11 +114,11 @@ class PairedDuplexQualification(unittest.IsolatedAsyncioTestCase):
             self.grant = paired.json()["token"]
 
     @asynccontextmanager
-    async def socket(self, *, lookup=None):
+    async def socket(self, *, lookup=None, send_hook=None):
         live = LiveSession()
         provider = _provider(live)
         with patch("avi.providers.gemini_live.GeminiLiveProvider", return_value=provider):
-            async with connection(origin=ORIGIN) as (incoming, outgoing):
+            async with connection(origin=ORIGIN, send_hook=send_hook) as (incoming, outgoing):
                 self.assertEqual((await outgoing.get())["type"], "websocket.accept")
                 start = _start()
                 capabilities = {"durable_runs": True}
@@ -125,8 +130,12 @@ class PairedDuplexQualification(unittest.IsolatedAsyncioTestCase):
                     if lookup == "recent":
                         capabilities["durable_run_discovery"] = True
                 start["capabilities"] = capabilities
+                if lookup is None:
+                    started = self.timing.now()
                 await send(incoming, start)
                 ready = await reply(outgoing)
+                if lookup is None:
+                    self.intervals["startToReady"] = self.timing.now() - started
                 self.assertEqual(ready["type"], "session.ready")
                 self.assertTrue(ready["capabilities"]["durable_runs"])
                 if lookup is None:
@@ -151,33 +160,47 @@ class PairedDuplexQualification(unittest.IsolatedAsyncioTestCase):
     async def interrupt(self, incoming, outgoing, live):
         speaker = PlaybackBuffer()
         opening = _pcm(10, 320)
+        opening_sent = self.timing.now()
         await send_frame(incoming, data=_uplink(opening))
         self.assertTrue((await live.uplink.get())["data"] == opening, "Missing opening audio")
         await live.push(_audio_message(_pcm(11, 480)))
         self.assertTrue(speaker.enqueue(await self.downlink(outgoing, 11)))
+        self.intervals["openingUplinkToFirstEnqueue"] = self.timing.now() - opening_sent
         # Uplink must reach Live while the previous generation is still queued.
         pcm = _pcm(22, 320)
+        barge_in = self.timing.now()
         await send_frame(incoming, data=_uplink(pcm, sequence=1, timestamp=20_000))
         audio = await live.uplink.get()
         self.assertEqual(audio["mime_type"], "audio/pcm;rate=16000")
         self.assertTrue(audio["data"] == pcm, "Uplink changed during playback")
         await live.push(_audio_message(_pcm(33, 480), interrupted=True))
         self.assertTrue(speaker.apply(await reply(outgoing)))
+        self.intervals["bargeInUplinkToFlush"] = self.timing.now() - barge_in
         self.assertEqual(speaker.flushed, 1)
+        self.assertFalse(speaker.queued)
         await live.push(_audio_message(_pcm(33, 480), turn_complete=True))
         return speaker
 
     async def test_english_barge_in_delegate_once_and_reconnect(self):
+        report = await self.qualify()
+        if os.getenv("AVI_PAIRED_TIMINGS") == "1":
+            print(json.dumps(report, sort_keys=True))
+
+    async def qualify(self, *, send_hook=None):
         async with asyncio.timeout(8):
-            async with self.socket() as (incoming, outgoing, live):
+            async with self.socket(send_hook=send_hook) as (incoming, outgoing, live):
                 speaker = await self.interrupt(incoming, outgoing, live)
+                delegated = self.timing.now()
                 await live.call("ask", DELEGATE_TOOL, query=QUERY)
                 receipt = await live.responses.get()
+                self.intervals["hermesDelegateToReceipt"] = self.timing.now() - delegated
                 self.assertEqual((receipt["id"], receipt["name"]), ("ask", DELEGATE_TOOL))
                 run_id = receipt["response"]["output"]["run_id"]
                 self.assertNotEqual(run_id, HANDLE)
+                requested = self.timing.now()
                 await live.call("read", RESULT_TOOL, run_id=run_id)
                 response = await live.responses.get()
+                self.intervals["hermesReadToResult"] = self.timing.now() - requested
                 self.assertEqual((response["id"], response["name"]), ("read", RESULT_TOOL))
                 result = response["response"]["output"]
                 self.assertEqual(result, {"status": "completed", "run_id": run_id, "result": RESULT})
@@ -189,9 +212,12 @@ class PairedDuplexQualification(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(replay["id"], "reread")
                 self.assertEqual(replay["response"]["output"], result)
                 # Model returns a distinct synthetic marker only after the verified result.
+                result_audio = self.timing.now()
                 await live.push(_audio_message(_pcm(44, 480), turn_complete=True))
                 self.assertTrue(speaker.enqueue(await self.downlink(outgoing, 44)))
+                self.intervals["resultAudioPushToEnqueue"] = self.timing.now() - result_audio
                 self.assertEqual(speaker.generation, 1)
+                self.assertTrue(speaker.queued == [_pcm(44, 320)], "Stale playback after flush")
 
             async with self.socket(lookup="recent") as (incoming, outgoing, _):
                 await send(incoming, {"protocol": "avip/1", "type": "agent.run.recent"})
@@ -205,6 +231,51 @@ class PairedDuplexQualification(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(saved["retained"])
                 self.assertEqual(saved["result"], result["result"])
             self.assertEqual(self.hermes.posts, [(run_id, {"input": QUERY})])
+            return {
+                "scenario": self.timing.scenario,
+                "intervalsMs": self.intervals,
+                "flushedFrames": speaker.flushed,
+            }
+
+    async def test_paused_clock_isolates_tool_wait_and_new_playback(self):
+        # Advance only at observable boundaries. No sleeps or wall-clock tolerances.
+        elapsed = 0
+        frame_delays = iter((17, 23))
+        original_response = LiveSession.send_tool_response
+
+        async def on_send(event):
+            nonlocal elapsed
+            if "bytes" in event:
+                elapsed += next(frame_delays)
+            elif "text" in event:
+                kind = json.loads(event["text"])["type"]
+                elapsed += {
+                    "session.ready": 9, "agent.run.authenticated": 100, "response.interrupted": 4,
+                }.get(kind, 0)
+
+        async def delayed_response(session, *, function_responses):
+            nonlocal elapsed
+            elapsed += {"ask": 30_000, "read": 12_000, "reread": 500}[function_responses["id"]]
+            await original_response(session, function_responses=function_responses)
+
+        with (
+            patch.object(self.timing, "now", lambda: elapsed),
+            patch.object(LiveSession, "send_tool_response", delayed_response),
+        ):
+            report = await self.qualify(send_hook=on_send)
+        self.assertEqual(report, {
+            "scenario": "paired-duplex-simulated",
+            "intervalsMs": {
+                "startToReady": 9,
+                "openingUplinkToFirstEnqueue": 17,
+                "bargeInUplinkToFlush": 4,
+                "hermesDelegateToReceipt": 30_000,
+                "hermesReadToResult": 12_000,
+                "resultAudioPushToEnqueue": 23,
+            },
+            "flushedFrames": 1,
+        })
+        self.assertEqual(elapsed, 42_653)  # Authentication and reread are excluded.
 
     async def test_healthy_voice_cannot_dispatch_with_an_unsafe_hermes_profile(self):
         async with asyncio.timeout(5), self.socket() as (_, _, live):
