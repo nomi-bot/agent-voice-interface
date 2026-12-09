@@ -3,32 +3,62 @@ import {AvipBrowserClient} from "./avip-client.js";
 
 const GRANT = /^[A-Za-z0-9_-]{43}$/;
 const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-const ACTIVE_RUN_STATES = new Set(["submitted", "queued", "running"]);
+const UNKNOWN = "We cannot confirm the outcome. Check this run again before starting another task.";
+const STATES = new Map([
+  ["submitted", "Submitted"], ["queued", "Queued"], ["running", "Running"],
+  ["completed", "Completed"], ["failed", "Failed"], ["cancelled", "Cancelled"],
+]);
+const EVENTS = new Map([
+  ["dispatching", "Sending task"], ["accepted", "Accepted"],
+  ["reconciled", "Status confirmed"], ["dispatch_uncertain", UNKNOWN],
+  ["reconciliation_pending", UNKNOWN], ["expired", "Time limit reached"],
+  ["expiry_cancel_requested", "Cancellation requested"],
+]);
+const DISPATCH_FAILURES = new Map([
+  ["dispatch_denied", "The agent declined the request."],
+  ["dispatch_unsupported", "The agent does not support this task."],
+  ["dispatch_failed", "The agent could not accept the request."],
+]);
 
-function label(value) {
-  const text = value.replaceAll("_", " ");
-  return text.charAt(0).toUpperCase() + text.slice(1);
-}
-
-function paragraph(text) {
-  const node = document.createElement("p");
-  node.textContent = text;
-  return node;
-}
-
-function renderResult(result) {
-  const heading = document.createElement("h3");
-  heading.textContent = label(result.state);
-  let message = result.result;
-  if (message === null) {
-    if (ACTIVE_RUN_STATES.has(result.state)) message = "This run is still in progress.";
-    else if (result.retained) message = "This run ended without a result.";
-    else message = "There is no retained result for this run.";
+function describeResult(run) {
+  const accepted = run.dispatch === "accepted";
+  if (run.reconciliationPending || run.dispatch === "uncertain" || run.dispatch === "dispatching") {
+    return [accepted ? "Accepted · Checking status" : "Outcome unknown", UNKNOWN];
   }
-  return [heading, paragraph(message)];
+  if (run.dispatch === "closed" || (!accepted && DISPATCH_FAILURES.has(run.failureCode))) {
+    return ["Not dispatched", DISPATCH_FAILURES.get(run.failureCode) ?? "The task was closed before dispatch."];
+  }
+  if (run.dispatch === "reserved") return ["Not dispatched yet", "The gateway has reserved this task."];
+  if (!accepted || !STATES.has(run.state)) return ["Outcome unknown", UNKNOWN];
+  if (run.state === "failed") return ["Failed", "The task failed."];
+  if (run.state === "cancelled") return ["Cancelled", "The task was cancelled."];
+  if (run.state === "completed") {
+    return ["Completed", run.result ?? (run.retained
+      ? "This run ended without a result." : "There is no retained result for this run.")];
+  }
+  if (run.expired) return ["Accepted · Time limit reached", UNKNOWN];
+  return ["Accepted", `${STATES.get(run.state)}. Read the result again later.`];
 }
 
-export function createRunPanel({socketUrl, onVoiceOptionChanged, paired = () => null}) {
+function renderResult(run) {
+  const [title, message] = describeResult(run);
+  const heading = document.createElement("h3");
+  heading.textContent = title;
+  const detail = document.createElement("p");
+  detail.textContent = message;
+  return [heading, detail];
+}
+
+function describeEvent({kind, payload}) {
+  if (kind === "failed" && DISPATCH_FAILURES.has(payload?.code)) {
+    return `Not dispatched · ${DISPATCH_FAILURES.get(payload.code)}`;
+  }
+  if (kind === "progress") return typeof payload?.text === "string" ? payload.text : "In progress";
+  if (kind === "completed" && typeof payload?.result === "string") return `Completed · ${payload.result}`;
+  return EVENTS.get(kind) ?? STATES.get(kind) ?? "Unrecognized update";
+}
+
+export function createRunPanel({socketUrl, onVoiceOptionChanged, paired = () => null, onPairLost}) {
   const panel = document.getElementById("runs");
   const option = document.getElementById("delegation-option");
   const choice = document.getElementById("voice-tasks");
@@ -43,7 +73,8 @@ export function createRunPanel({socketUrl, onVoiceOptionChanged, paired = () => 
   const attach = document.getElementById("run-attach");
   const status = document.getElementById("run-status");
   const output = document.getElementById("run-output");
-  let busy = false;
+  let activeClient = null;
+  let displayedRun = null;
 
   function message(text, warning = false) {
     status.hidden = !text;
@@ -52,6 +83,7 @@ export function createRunPanel({socketUrl, onVoiceOptionChanged, paired = () => 
   }
 
   function resetOutput() {
+    displayedRun = null;
     output.hidden = true;
     output.replaceChildren();
     message("");
@@ -62,20 +94,20 @@ export function createRunPanel({socketUrl, onVoiceOptionChanged, paired = () => 
     recentField.hidden = true;
   }
 
-  function showReplay(response) {
+  function showReplay(id, response) {
     if (response.snapshot) {
-      output.append(...renderResult(response.snapshot));
+      output.replaceChildren(...renderResult(response.snapshot));
     } else if (response.events.length) {
       const list = document.createElement("ol");
       for (const event of response.events) {
         const item = document.createElement("li");
-        const summary = [label(event.kind), event.payload?.text, event.payload?.result, event.payload?.code];
-        item.textContent = summary.filter((part) => typeof part === "string" && part.length).join(" · ");
+        item.textContent = describeEvent(event);
         list.append(item);
       }
-      output.append(list);
+      output.replaceChildren(list);
     }
     output.hidden = !output.hasChildNodes();
+    displayedRun = output.hidden ? null : id;
     cursorInput.value = String(response.cursor);
     message(response.events.length ? "Run updates loaded." : response.snapshot ? "Run snapshot loaded." : "No new updates.");
   }
@@ -85,6 +117,16 @@ export function createRunPanel({socketUrl, onVoiceOptionChanged, paired = () => 
     choice.checked = false;
   }
 
+  function clearAccess() {
+    activeClient?.close();
+    activeClient = null;
+    clearCredential();
+    clearRecentRuns();
+    runId.value = "";
+    cursorInput.value = "0";
+    resetOutput();
+  }
+
   function takeGrant() {
     const grant = input.value.trim();
     input.value = "";
@@ -92,9 +134,9 @@ export function createRunPanel({socketUrl, onVoiceOptionChanged, paired = () => 
   }
 
   async function lookup(operation) {
-    if (panel.hidden || busy) return;
-    resetOutput();
+    if (panel.hidden || activeClient) return;
     const id = runId.value.trim();
+    if (operation !== "attach" || displayedRun !== id) resetOutput();
     const cursor = cursorInput.valueAsNumber;
     let grant = paired() || takeGrant();
     if (operation !== "recent" && !RUN_ID.test(id)) {
@@ -113,47 +155,61 @@ export function createRunPanel({socketUrl, onVoiceOptionChanged, paired = () => 
       return;
     }
     if (operation === "recent") clearRecentRuns();
-    busy = true;
+    const usingPair = Boolean(paired());
     const controls = [recent, result, attach, runList, runId, cursorInput];
     for (const control of controls) control.disabled = true;
     message("Connecting to the task runtime…");
-    let client;
+    const client = new AvipBrowserClient({
+      url: socketUrl,
+      requestId: `lookup-${crypto.randomUUID()}`,
+      deviceId: "browser-run-lookup",
+      capabilities: {durable_runs: true, ...(operation === "recent" ? {durable_run_discovery: true} : {})},
+    });
+    activeClient = client;
     try {
-      client = new AvipBrowserClient({
-        url: socketUrl,
-        requestId: `lookup-${crypto.randomUUID()}`,
-        deviceId: "browser-run-lookup",
-        capabilities: {durable_runs: true, ...(operation === "recent" ? {durable_run_discovery: true} : {})},
-      });
       await client.connect();
       await client.start();
       await client.authenticateRun(grant);
       grant = null;
       if (operation === "recent") {
         const runs = await client.recentRuns();
+        if (client !== activeClient) return;
         runList.replaceChildren(
           new Option("Choose a run", ""),
-          ...runs.map((run) => new Option(`${label(run.state)} · ${run.run_id}`, run.run_id)),
+          ...runs.map((run) => new Option(`${STATES.get(run.state) ?? "Unknown"} · ${run.run_id}`, run.run_id)),
         );
         recentField.hidden = !runs.length;
         message(runs.length ? (paired() ? "Choose a run to read it." : "Choose a run and enter your grant again to read it.")
           : "No recent runs for this grant.");
       } else if (operation === "attach") {
-        showReplay(await client.readRun(id, cursor));
+        const replay = await client.readRun(id, cursor);
+        if (client === activeClient) showReplay(id, replay);
       } else {
         const outcome = await client.readRun(id);
-        output.append(...renderResult(outcome));
+        if (client !== activeClient) return;
+        output.replaceChildren(...renderResult(outcome));
+        displayedRun = id;
         output.hidden = false;
         message(outcome.result === null ? "Run status loaded." : "Run result loaded.");
       }
-    } catch {
-      clearRecentRuns();
-      message("The gateway could not read this run. Check the grant, run ID, and cursor.", true);
+    } catch (error) {
+      if (client !== activeClient) return;
+      if (error.message === "invalid_run_authentication" || error.message === "access_denied") {
+        clearAccess();
+        if (usingPair && !client.runAuthenticated) onPairLost?.();
+        message("Access denied. Check your grant and run ID.", true);
+      } else {
+        resetOutput();
+        message(operation === "recent" ? "Could not load recent runs. Try again." :
+          "We cannot confirm the outcome. Check the connection, run ID and cursor, then read the result again.", true);
+      }
     } finally {
       grant = null;
-      client?.close();
-      for (const control of controls) control.disabled = false;
-      busy = false;
+      client.close();
+      if (activeClient === client) activeClient = null;
+      if (!activeClient) {
+        for (const control of controls) control.disabled = false;
+      }
     }
   }
 
@@ -178,9 +234,7 @@ export function createRunPanel({socketUrl, onVoiceOptionChanged, paired = () => 
   return {
     configure(available, canDelegate) {
       if (!panel.hidden && !available) {
-        clearCredential();
-        clearRecentRuns();
-        resetOutput();
+        clearAccess();
       }
       if (!canDelegate) choice.checked = false;
       panel.hidden = !available;
@@ -203,5 +257,6 @@ export function createRunPanel({socketUrl, onVoiceOptionChanged, paired = () => 
     },
 
     clearCredential,
+    clearAccess,
   };
 }

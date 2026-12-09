@@ -344,7 +344,11 @@ export class AvipBrowserClient {
         const {status, retained, result} = reply;
         if (status?.run_id !== runId || typeof status.state !== "string" || typeof retained !== "boolean"
             || (result !== null && (typeof result !== "string" || !retained))) fail("invalid_run_reply");
-        const value = {state: status.state, retained, result};
+        const value = {
+          state: status.state, retained, result, dispatch: status.dispatch,
+          failureCode: status.failure_code, reconciliationPending: status.reconciliation_pending,
+          expired: status.expired,
+        };
         if (afterCursor === null && reply.type === "agent.run.result") return value;
         if (afterCursor === null || reply.type !== "agent.run.snapshot" || events.length || snapshot
             || !Number.isSafeInteger(status.cursor) || status.cursor < cursor) fail("invalid_run_reply");
