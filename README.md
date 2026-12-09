@@ -67,6 +67,23 @@ This skeleton does not load environment files. Never commit a populated `.env`.
 python -m unittest discover -s tests -v
 ```
 
+## Try a simulated device status offline
+
+With the development dependencies installed, run this from the repository root.
+
+```sh
+python -m unittest discover -s tests -p 'test_simulated_device.py' -v
+```
+
+The test injects `SimulatedDeviceBackend` into `DurableRunService` and drives
+`/ws/avip` in process. A scripted voice provider submits the exact read-only
+query `device.status` after authentication. The provider and the AVIP client
+read the same stored battery and connection report. Both readings come from
+the simulator constructor. No hardware, listener or model account is needed.
+
+The simulator has no actions, cancellation or external recovery. It is only
+enabled by explicit Python composition. The default gateway stays unchanged.
+
 ## Run the local Hermes gateway
 
 Use a dedicated Hermes API server at a numeric loopback origin. The example
