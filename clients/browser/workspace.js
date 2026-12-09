@@ -20,6 +20,7 @@ const localTasks = location.origin === "http://127.0.0.1:8000";
 const socketUrl = `ws://${location.host}/ws/avip`;
 const deviceId = `browser-${globalThis.crypto?.randomUUID?.() ?? Date.now()}`;
 let pairedGrant = null;
+let pairExpiresAt = 0;
 let pairMessage = "";
 const trusted = byId("trusted-enabled");
 const runs = createRunPanel({
@@ -33,15 +34,22 @@ async function pairFromLauncher() {
   history.replaceState(null, "", location.pathname);
   if (!localTasks || !/^[A-Za-z0-9_-]{43}$/.test(code)) return;
   try {
+    // The gateway issues the grant before its response reaches this tab.
+    const requestedAt = Date.now();
     const response = await fetch("/voice/pair", {
       method: "POST", headers: {"X-AVI-Pair": code}, signal: AbortSignal.timeout(5000),
     });
     if (!response.ok) throw new Error("Pairing refused");
     const {token, expires_in} = await response.json();
+    pairExpiresAt = requestedAt + expires_in * 1000;
+    if (!Number.isFinite(pairExpiresAt) || Date.now() >= pairExpiresAt) {
+      pairMessage = "Pairing expired.";
+      return;
+    }
     pairedGrant = token;
     setTimeout(() => {
       if (pairedGrant) forgetPair("Pairing expired.");
-    }, expires_in * 1000);
+    }, pairExpiresAt - Date.now());
   } catch {
     pairMessage = "Pairing failed.";
   }
@@ -49,6 +57,7 @@ async function pairFromLauncher() {
 
 function forgetPair(message) {
   pairedGrant = null;
+  if (setup?.usingPair) setup.grant = null;
   pairMessage = message;
   taskAuthorized = false;
   runs.clearAccess();
@@ -57,16 +66,18 @@ function forgetPair(message) {
 
 byId("unpair").addEventListener("click", async () => {
   if (!pairedGrant) return;
+  const token = pairedGrant;
+  forgetPair("Disconnected locally. Waiting for the gateway.");
   try {
     const response = await fetch("/voice/unpair", {
-      method: "POST", headers: {"X-AVI-Pair": pairedGrant}, signal: AbortSignal.timeout(5000),
+      method: "POST", headers: {"X-AVI-Pair": token}, signal: AbortSignal.timeout(5000),
     });
-    if (!response.ok && response.status !== 403) throw new Error("Disconnect failed");
-    location.replace("/voice");
+    if (response.status !== 204) throw new Error("Disconnect unconfirmed");
+    pairMessage = "Disconnected.";
   } catch {
-    setNotice("Disconnect failed", "Check the gateway and retry.");
-    renderSession();
+    pairMessage = "Disconnected locally. Could not confirm revocation with the gateway.";
   }
+  renderGateway();
 });
 trusted.addEventListener("change", renderSession);
 const timeLabel = new Intl.DateTimeFormat(undefined, {hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23"});
@@ -528,7 +539,7 @@ async function startSession() {
   let attempt;
   try {
     attempt = {
-      usingPair: Boolean(pairedGrant),
+      usingPair: Boolean(pairedGrant && trusted.checked),
       grant: pairedGrant ? (trusted.checked ? pairedGrant : null) : runs.takeVoiceGrant(),
     };
   } catch {
@@ -581,7 +592,7 @@ async function startSession() {
   try {
     await session.start({
       connect: async (lease) => {
-        const tasksRequested = Boolean(attempt.grant);
+        const tasksRequested = attempt.usingPair || Boolean(attempt.grant);
         const client = new AvipBrowserClient({
           url: socketUrl,
           requestId: `voice-${crypto.randomUUID()}`,
@@ -600,16 +611,26 @@ async function startSession() {
         await client.connect();
         const ready = await client.start();
         if (tasksRequested) {
-          const authorization = client.authenticateRun(attempt.grant);
-          attempt.grant = null;
+          // A successful reply describes the gateway at authentication time.
+          // Timers may be suspended, and a parallel lookup can lose pairing.
+          const checkAttempt = () => {
+            if (setup !== attempt || voice !== session || ending) throw new Error("session_closed");
+            if (!attempt.usingPair) return;
+            if (pairedGrant && Date.now() >= pairExpiresAt) forgetPair("Pairing expired.");
+            if (!pairedGrant) throw new Error("pairing_lost");
+          };
           try {
+            checkAttempt();
+            const authorization = client.authenticateRun(attempt.grant);
+            attempt.grant = null;
             await authorization;
+            checkAttempt();
           } catch {
             const error = new Error("task_authorization_failed");
             error.code = "task_authorization_failed";
             throw error;
           }
-          if (voice === session && !ending) taskAuthorized = true;
+          taskAuthorized = true;
         }
         return {client, ready};
       },
