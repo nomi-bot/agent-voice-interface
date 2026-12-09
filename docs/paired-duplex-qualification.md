@@ -88,23 +88,74 @@ no challenge and submit no task. Preflight provides no timing evidence.
 
 ## Separate device trial with live-use authorization
 
-Google receives microphone audio and delegated results. Use an isolated,
-tool-free Hermes profile and a fresh paired tab. Keep keys, grants, run IDs,
-pairing links, audio and transcripts out of the report.
+Google receives microphone audio and delegated results. Obtain explicit
+authorization for the microphone, voice provider and Hermes inference before
+the trial. Keep keys, grants, pairing links, run IDs, code words, audio and
+transcripts out of reports.
 
-1. Enable **Trusted text** and choose **Start session**. Observe readiness,
-   then listen for the first audible reply to this English request,
-   “Count slowly from one to ten.” While hearing the count, interrupt with
-   “Stop counting. Ask Hermes what color the sky is in the phrase ‘a blue
-   sky’. Read its one-word answer aloud.” Keep the mic open throughout.
-2. Note when the count stops and whether it resumes unexpectedly. Track
-   the wait for Hermes separately from the first reply. Listen for
-   “Blue” in English. Check the backend dispatch count for this trial.
-   Require one accepted task and a completed answer matching what was heard.
-3. End the session. In the same tab, use **Find my runs** and **Read result**.
-   Compare the run identity and answer locally. Verify the count stays at
-   one. Reloading or pairing again creates a different authorization context.
-4. Record the commit, platform, provider and executor availability separately,
-   observed playback overlap, interruption, dispatch count, spoken match and
-   reconnect match. Mark each missing observation unverified. Claim a live
-   pass only when all steps were observed. Disconnect the paired tab.
+### Check the trial setup
+
+- Verify the running AVI gateway, its voice provider adapter and the browser
+  assets actually loaded from `/voice` come from the same commit. Compare
+  served files with that build. [Packaged assets](providers/gemini-live.md#browser-assets)
+  can take precedence over checkout files.
+- Verify the model and inference provider available to the **Hermes API
+  server** handling `/v1/runs` independently of the AVI voice provider.
+  A working Hermes CLI or gateway, a healthy AVI mount and an authentication
+  challenge cannot establish API inference. Require evidence of actual
+  provider execution for the trial run.
+- Use an isolated, read-only [Hermes test profile](providers/gemini-live.md#trusted-text-on-a-paired-browser)
+  with no tools, MCP, personal context or ambient access. Have Hermes pick
+  one fresh, unpredictable, non-sensitive English code word inside that
+  profile only after dispatch and return just that word. Keep the speaker
+  and voice model blind until the completed result reaches the model.
+  Exclude hints, examples and candidate words from prompts, task input,
+  history and visible setup.
+
+### Run one English trial
+
+1. Use a fresh paired tab and a **new voice provider session** for each
+   attempt, with no resumed context. Enable **Trusted text** and choose
+   **Start session**. Once ready, say “Count slowly from one to ten.”
+   Keep the microphone open. While the count is audible, interrupt with
+   “Stop counting. Ask Hermes for this trial’s code word. Wait for the
+   result, then say only that word.”
+2. Confirm the count stops and stays stopped. Note the first audible reply
+   and the interruption delay separately from the Hermes wait. Check that
+   the delegated request contains no proposed answer. Require exactly one
+   Hermes dispatch (a single `POST /v1/runs`, accepted). Correlate the AVI run
+   receipt with its Hermes run locally.
+3. Verify the order locally. Hermes completes that run, AVI delivers its
+   matching `completed` result to the voice model, then the model begins
+   its answer. Require exactly the returned word, audible in English.
+   Have the listener identify what they heard before viewing the result.
+   Reject any new speech between cutoff and result delivery, including
+   acknowledgments after a receipt or pending status.
+4. End the voice session. In the same tab with the same grant, reconnect
+   through **Find my runs** and **Read result**. Require the same AVI run
+   ID, completed status and identical retained word, still exactly one
+   dispatch. Avoid reload, re-pairing or a second spoken request. Select
+   **Disconnect** after checking.
+
+### Offline protocol review
+
+Walk through these hypothetical traces without opening a session. Each row
+assumes the other checks pass. These are manual verdicts, separate from the
+automated PCM tests above.
+
+| Observation | Expected verdict |
+| --- | --- |
+| One dispatch, matching completed result delivered, exact word audible afterward, same run and word on reconnect | Pass the sequence check |
+| Prompt leaks the word, or the model proposes a guess that Hermes echoes | Fail even if the words match |
+| Model generates new speech before result delivery, even if playback is delayed or the guess is correct | Fail |
+| Count continues or resumes, answer differs, or only text appears | Fail |
+| Zero or multiple dispatches, wrong run, or reconnect changes the result or submits again | Fail |
+| Result delivery order, dispatch count, build identity or provider execution cannot be established | Unverified |
+
+Report the commit, platform, voice and Hermes API providers, playback
+overlap, cutoff, dispatch count, result ordering, audible match and reconnect
+match. Record each missing observation as **unverified**. A controlled
+Hermes fixture can exercise voice delivery of a supplied result. The JEV-33
+prerecorded cohort evaluates replayed input. Reserve a **live English
+full-duplex + Hermes pass** for an observed real-mic trial with actual voice
+and Hermes inference and every check satisfied.
