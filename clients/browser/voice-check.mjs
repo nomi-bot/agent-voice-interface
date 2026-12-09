@@ -298,6 +298,29 @@ await check("chunker-resamples-48k-across-pushes", async () => {
   assert.equal(once.pending.length, 0);
 });
 
+for (const rate of [48000, 44100, 16000]) {
+  await check(`chunker-preserves-10s-across-blocks-${rate}`, async () => {
+    const input = Float32Array.from({length: rate * 10}, (_, i) => ((i * 73) % 1999 - 999) / 1000);
+    input.fill(0, rate + 13, rate * 2);
+    input.fill(0, rate * 7, rate * 9 + 37);
+    const whole = new FrameChunker().push(input, rate);
+    assert.equal(whole.length, 500);
+    if (rate === 16000) assert.deepEqual(Buffer.concat(whole), Buffer.from(floatToS16le(input)));
+
+    for (const size of [128, 480, rate / 50]) {
+      const chunker = new FrameChunker();
+      const frames = [];
+      for (let offset = 0; offset < input.length; offset += size) {
+        if (offset % (size * 31) === 0) assert.deepEqual(chunker.push([], rate), []);
+        frames.push(...chunker.push(input.subarray(offset, offset + size), rate));
+      }
+      assert.equal(frames.length, 500, `block size ${size}`);
+      assert.equal(chunker.pending.length, 0, `pending samples at block size ${size}`);
+      frames.forEach((frame, i) => assert.deepEqual(frame, whole[i], `block size ${size}, frame ${i}`));
+    }
+  });
+}
+
 await check("secure-context-and-gateway-origin", async () => {
   const secure = secureContext(pageLocation("https://example.com/voice"));
   assert.equal(secure.ok, true);
