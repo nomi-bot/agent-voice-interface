@@ -22,7 +22,10 @@ const deviceId = `browser-${globalThis.crypto?.randomUUID?.() ?? Date.now()}`;
 let pairedGrant = null;
 let pairMessage = "";
 const trusted = byId("trusted-enabled");
-const runs = createRunPanel({socketUrl, onVoiceOptionChanged: renderSession, paired: () => pairedGrant});
+const runs = createRunPanel({
+  socketUrl, onVoiceOptionChanged: renderSession, paired: () => pairedGrant,
+  onPairLost: () => forgetPair("Pairing expired. Reopen the desktop launcher."),
+});
 
 async function pairFromLauncher() {
   if (!location.hash.startsWith("#pair=")) return;
@@ -48,7 +51,7 @@ function forgetPair(message) {
   pairedGrant = null;
   pairMessage = message;
   taskAuthorized = false;
-  runs.clearCredential();
+  runs.clearAccess();
   renderGateway();
 }
 
@@ -603,6 +606,7 @@ async function startSession() {
     if (voice !== session || ending || finished) return;
     if (error?.code === "task_authorization_failed") {
       if (pairedGrant) forgetPair("Pairing expired. Reopen the desktop launcher.");
+      else runs.clearAccess();
       setNotice("Task authorization failed", "Enter a current local grant in Agents and start the session again.");
     } else if (!notice) {
       setNotice("Voice session could not open", "Check the gateway and microphone, then start the session again.");
@@ -673,7 +677,7 @@ document.querySelector(".skip-link").addEventListener("click", (event) => {
 });
 window.addEventListener("hashchange", () => changeView(true));
 window.addEventListener("pagehide", () => {
-  runs.clearCredential();
+  runs.clearAccess();
   if (setup || voice?.running) void endSession();
 });
 document.addEventListener("visibilitychange", () => {
