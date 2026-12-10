@@ -17,6 +17,7 @@ import asyncio
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from hashlib import sha256
 import json
 import logging
 import os
@@ -52,6 +53,7 @@ _MAX_AUDIO_EVENTS = 8
 _MAX_CONTROL_EVENTS = 32
 _MAX_TOOL_RESULT_BYTES = 16_384
 _MAX_PENDING_TOOL_CALLS = 16
+_MAX_DELEGATION_EVIDENCE_EVENTS = 64
 _TEXT_TURN_MAX = 2_000
 
 _END = object()
@@ -96,6 +98,75 @@ class ToolHandshakeReport:
     reason: str
     model: str | None = None
     behaviors: tuple[ToolBehaviorReport, ...] = ()
+
+
+def _run_key(run_id: object) -> bytes | None:
+    if type(run_id) is str and 0 < len(run_id) <= 128 and run_id.isascii():
+        return sha256(run_id.encode("ascii")).digest()
+    return None
+
+
+@dataclass(frozen=True)
+class _PendingTool:
+    name: str
+    requested_run: bytes | None
+
+
+class _DelegationEvidence:
+    """A bounded, connection-local trace of adapter observations."""
+
+    def __init__(self):
+        self.events: list[dict] = []
+        self.runs: dict[bytes, int] = {}
+        self.truncated = False
+
+    def record(self, event: str, **fields: int | str) -> None:
+        if len(self.events) >= _MAX_DELEGATION_EVIDENCE_EVENTS:
+            self.truncated = True
+            return
+        self.events.append({"event": event, **fields})
+
+    def audio(self, event: str) -> None:
+        # One observation per consecutive span. Tool boundaries and turn
+        # events break the span, even if the model's audio was continuous.
+        if not self.events or self.events[-1]["event"] != event:
+            self.record(event)
+
+    def start_send(self, tool: _PendingTool, body: dict) -> int | None:
+        if tool.name not in (DELEGATE_TOOL, RESULT_TOOL):
+            return None
+        send = len(self.events) + 1
+        if len(self.events) >= _MAX_DELEGATION_EVIDENCE_EVENTS:
+            self.truncated = True
+            return None
+
+        reply, run = self._classify_reply(tool, body)
+        fields = {"run": self.runs.setdefault(run, len(self.runs) + 1)} if run else {}
+        self.record("send_started", send=send, reply=reply, **fields)
+        return send
+
+    @staticmethod
+    def _classify_reply(tool: _PendingTool, body: dict) -> tuple[str, bytes | None]:
+        if "error" in body or type(body.get("output")) is not dict:
+            return "error", None
+        output = body["output"]
+        run = _run_key(output.get("run_id"))
+        status = output.get("status")
+        if tool.name == DELEGATE_TOOL:
+            if status == "pending_reconciliation" and run is None:
+                return "pending", None
+            return "admission", run
+        if run is None or run != tool.requested_run:
+            return "unmatched", None
+        if status in ("submitted", "queued", "running", "pending_reconciliation"):
+            return "pending", run
+        result = output.get("result")
+        if status == "completed" and type(result) is str and result.strip():
+            return "completed", run
+        return "no_result", run
+
+    def snapshot(self) -> dict:
+        return {"events": [dict(event) for event in self.events], "truncated": self.truncated}
 
 
 class _ChunkQueue:
@@ -319,8 +390,9 @@ class GeminiLiveProvider:
         self._suppress_audio = False
         self._emitted_audio = False
         self.suppressed_audio_chunks = 0
-        self._pending_tools: dict[str, str] = {}
+        self._pending_tools: dict[str, _PendingTool] = {}
         self._delegation = False
+        self._delegation_evidence: _DelegationEvidence | None = None
         self.result_wait_seconds = 0
         self._generation_complete = False
         self._interaction_status: str | None = None
@@ -343,9 +415,16 @@ class GeminiLiveProvider:
         if self._state != "idle":
             raise RuntimeError("Configure delegation before opening Gemini Live")
         self._delegation = True
+        self._delegation_evidence = _DelegationEvidence()
         # Keep a slow Hermes run inside one Live function response.
         self.result_wait_seconds = 35
         self.tool_behavior = "BLOCKING"
+
+    def delegation_evidence(self) -> dict | None:
+        """Copy the local trace. SDK send return is not a consumption acknowledgment."""
+        if self._delegation_evidence is None:
+            return None
+        return self._delegation_evidence.snapshot()
 
     def connect_config(self):
         if not self._delegation:
@@ -436,18 +515,32 @@ class GeminiLiveProvider:
         body = _tool_response_body(result)
         if self._state != "open" or self._session is None:
             raise RuntimeError("provider is not open")
-        name = self._pending_tools.pop(call_id, None)
-        if name is None:
+        tool = self._pending_tools.pop(call_id, None)
+        if tool is None:
             raise ValueError("unknown tool call")
-        response: dict[str, Any] = {"id": call_id, "name": name, "response": body}
+        response: dict[str, Any] = {"id": call_id, "name": tool.name, "response": body}
         if self.tool_behavior == "NON_BLOCKING":
             response["scheduling"] = "WHEN_IDLE"
         failure: str | None = None
+        evidence = self._delegation_evidence
+        send = evidence.start_send(tool, body) if evidence is not None else None
         try:
             await self._session.send_tool_response(function_responses=response)  # type: ignore[attr-defined]
+        except asyncio.CancelledError:
+            if evidence is not None and send is not None:
+                evidence.record("send_cancelled", send=send)
+            raise
         except Exception as exc:
-            self._pending_tools[call_id] = name
+            self._pending_tools[call_id] = tool
+            if evidence is not None and send is not None:
+                evidence.record("send_failed", send=send)
+            if tool.name in (DELEGATE_TOOL, RESULT_TOOL):
+                # SDK exceptions may include the submitted Hermes response.
+                exc = RuntimeError("delegation tool response failed")
             failure = await self._fail(exc)
+        else:
+            if evidence is not None and send is not None:
+                evidence.record("send_returned", send=send)
         if failure is not None:
             raise ProviderSessionError(failure)
 
@@ -470,6 +563,8 @@ class GeminiLiveProvider:
         if self._suppress_audio or not self._emitted_audio:
             return
         self._hold_generation()
+        if self._delegation_evidence is not None:
+            self._delegation_evidence.record("interrupted")
         failure: str | None = None
         try:
             await self._session.send_client_content(turns=None, turn_complete=True)  # type: ignore[attr-defined]
@@ -610,6 +705,8 @@ class GeminiLiveProvider:
                 if self._emit_pcm(pcm, rate):
                     return True
         else:
+            if self._delegation_evidence is not None:
+                self._delegation_evidence.record("interrupted")
             if self._emitted_audio or self._suppress_audio:
                 self._hold_generation()
             else:
@@ -631,6 +728,8 @@ class GeminiLiveProvider:
                 transcript = getattr(content, "output_transcription", None)
                 text = getattr(transcript, "text", None) if transcript is not None else None
                 self._release_generation()
+                if self._delegation_evidence is not None:
+                    self._delegation_evidence.record("turn_complete")
                 self._events.push_control(
                     VoiceEvent(
                         kind="turn_complete",
@@ -669,6 +768,8 @@ class GeminiLiveProvider:
 
         if self._suppress_audio:
             self.suppressed_audio_chunks += 1
+            if self._delegation_evidence is not None:
+                self._delegation_evidence.audio("suppressed_audio")
             return False
         source = self.output_rate_hz if rate is None else rate
         if self._seen_audio and source != self._source_rate:
@@ -687,6 +788,8 @@ class GeminiLiveProvider:
                 VoiceEvent(kind="error", payload={"code": "invalid_audio"})
             )
             return True
+        if self._delegation_evidence is not None:
+            self._delegation_evidence.audio("model_audio")
         if converted:
             self._events.push_audio(converted)
             self._emitted_audio = True
@@ -706,11 +809,17 @@ class GeminiLiveProvider:
                 VoiceEvent(kind="error", payload={"code": "tool_call_overflow"})
             )
             return
-        self._pending_tools[call_id] = name
+        args = _tool_args(call)
+        requested_run = (
+            _run_key(args.get("run_id"))
+            if self._delegation_evidence is not None and name == RESULT_TOOL
+            else None
+        )
+        self._pending_tools[call_id] = _PendingTool(name, requested_run)
         self._events.push_control(
             VoiceEvent(
                 kind="tool_call",
-                payload={"id": call_id, "name": name, "args": _tool_args(call)},
+                payload={"id": call_id, "name": name, "args": args},
             )
         )
 
