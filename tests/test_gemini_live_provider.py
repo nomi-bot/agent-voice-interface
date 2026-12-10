@@ -1,10 +1,13 @@
 """VoiceProvider contract for the Gemini Live adapter. No network by default."""
 
 import asyncio
+import json
 from pathlib import Path
 import traceback
+from types import SimpleNamespace
 import unittest
 
+from avi.core.voice_delegation import DELEGATE_TOOL, RESULT_TOOL
 from avi.main import resolve_browser_dir
 from avi.providers.gemini_live import (
     CANCEL_SIGNAL,
@@ -182,6 +185,160 @@ class ResamplerTests(unittest.TestCase):
 
 
 class ProviderContractTests(unittest.IsolatedAsyncioTestCase):
+    async def test_delegation_evidence_orders_matched_send_and_fresh_audio(self):
+        session = FakeSession()
+        provider = _provider(session)
+        provider.enable_delegation_tools()
+        await provider.start()
+        self.addAsyncCleanup(provider.close)
+        events = provider.events()
+        run = "private-run-one"
+
+        async def call(call_id, name, **args):
+            function = SimpleNamespace(id=call_id, name=name, args=args)
+            await session.push(_Message(tool_call=SimpleNamespace(function_calls=[function])))
+            self.assertEqual((await anext(events)).kind, "tool_call")
+
+        async def send(call_id, name, body, **args):
+            await call(call_id, name, **args)
+            await provider.tool_result(call_id, body)
+
+        completed = {"status": "completed", "run_id": run, "result": "private-word"}
+        await session.push(_audio_message(_pcm(11, 480)))
+        self.assertEqual((await anext(events)).kind, "audio")
+        await session.push(_audio_message(_pcm(22, 480), interrupted=True))
+        self.assertEqual((await anext(events)).kind, "interrupted")
+        await session.push(_audio_message(_pcm(22, 480), turn_complete=True))
+        self.assertEqual((await anext(events)).kind, "turn_complete")
+
+        await send("private-admit", DELEGATE_TOOL, {"output": {"status": "completed", "run_id": run}},
+                   query="private-query")
+        await session.push(_audio_message(_pcm(33, 480)))
+        self.assertEqual((await anext(events)).kind, "audio")
+        await send("private-poll", RESULT_TOOL, {"output": {"status": "running", "run_id": run}},
+                   run_id=run)
+        await send("private-denied", RESULT_TOOL, {"error": {"code": "private-error"}}, run_id=run)
+        await send("private-unmatched", RESULT_TOOL, {"output": completed}, run_id="private-other")
+        await send("private-empty", RESULT_TOOL, {"output": {**completed, "result": ""}}, run_id=run)
+
+        send_entered, release_send = asyncio.Event(), asyncio.Event()
+        original_send = session.send_tool_response
+
+        async def blocked_send(*, function_responses):
+            send_entered.set()
+            await release_send.wait()
+            await original_send(function_responses=function_responses)
+
+        session.send_tool_response = blocked_send
+        await call("private-final", RESULT_TOOL, run_id=run)
+        async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+            tasks.create_task(provider.tool_result("private-final", {"output": completed}))
+            await send_entered.wait()
+            await session.push(_audio_message(_pcm(44, 480)))
+            self.assertEqual((await anext(events)).kind, "audio")
+            await session.push(_audio_message(_pcm(55, 480), interrupted=True))
+            self.assertEqual((await anext(events)).kind, "interrupted")
+            release_send.set()
+
+        await session.push(_audio_message(_pcm(55, 480), turn_complete=True))
+        self.assertEqual((await anext(events)).kind, "turn_complete")
+        await session.push(_audio_message(_pcm(66, 480), turn_complete=True))
+        audible = await anext(events)
+        self.assertEqual(audible.kind, "audio")
+        self.assertEqual(audible.payload, _pcm(66, 320))
+        self.assertEqual((await anext(events)).kind, "turn_complete")
+        await provider.close()
+
+        report = provider.delegation_evidence()
+        self.assertFalse(report["truncated"])
+        timeline = report["events"]
+        self.assertEqual([row["event"] for row in timeline], [
+            "model_audio", "interrupted", "suppressed_audio", "turn_complete",
+            "send_started", "send_returned", "model_audio",
+            "send_started", "send_returned", "send_started", "send_returned",
+            "send_started", "send_returned", "send_started", "send_returned",
+            "send_started", "model_audio", "interrupted", "send_returned",
+            "suppressed_audio", "turn_complete", "model_audio", "turn_complete",
+        ])
+        starts = [row for row in timeline if row["event"] == "send_started"]
+        self.assertEqual([row["reply"] for row in starts],
+                         ["admission", "pending", "error", "unmatched", "no_result", "completed"])
+        self.assertEqual({row["run"] for row in starts if "run" in row}, {1})
+        self.assertNotIn("run", starts[3])
+        self.assertEqual(timeline[18]["send"], starts[-1]["send"])
+        self.assertNotIn("private-", json.dumps(report))
+
+    async def test_delegation_evidence_records_failed_and_cancelled_sends(self):
+        session = FakeSession()
+        provider = _provider(session)
+        provider.enable_delegation_tools()
+        await provider.start()
+        self.addAsyncCleanup(provider.close)
+        events = provider.events()
+        run = "private-run"
+        result = {"output": {"status": "completed", "run_id": run, "result": "private-word"}}
+        entered = asyncio.Event()
+        original_send = session.send_tool_response
+
+        async def block_send(**kwargs):
+            entered.set()
+            await asyncio.Event().wait()
+
+        async def read(call_id):
+            function = SimpleNamespace(id=call_id, name=RESULT_TOOL, args={"run_id": run})
+            await session.push(_Message(tool_call=SimpleNamespace(function_calls=[function])))
+            self.assertEqual((await anext(events)).kind, "tool_call")
+
+        session.send_tool_response = block_send
+        await read("private-cancel")
+        async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+            send = tasks.create_task(provider.tool_result("private-cancel", result))
+            await entered.wait()
+            send.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await send
+
+        session.send_tool_response = original_send
+        session.fail_tool = RuntimeError("SDK rejected private-word for private-run")
+        await read("private-failure")
+        with self.assertLogs("avi.providers.gemini_live", level="WARNING") as logs:
+            with self.assertRaises(ProviderSessionError) as caught:
+                await provider.tool_result("private-failure", result)
+        self.assertNotIn("private-", str(caught.exception))
+        self.assertNotIn("private-", str((await anext(events)).payload))
+        self.assertNotIn("private-", str(logs.output))
+        self.assertEqual(session.tools, [])
+        self.assertEqual(provider.delegation_evidence(), {"truncated": False, "events": [
+            {"event": "send_started", "reply": "completed", "send": 1, "run": 1},
+            {"event": "send_cancelled", "send": 1},
+            {"event": "send_started", "reply": "completed", "send": 3, "run": 1},
+            {"event": "send_failed", "send": 3},
+        ]})
+
+    async def test_delegation_evidence_is_bounded_and_detached_from_playback(self):
+        session = FakeSession()
+        provider = _provider(session)
+        self.assertIsNone(provider.delegation_evidence())
+        provider.enable_delegation_tools()
+        await provider.start()
+        self.addAsyncCleanup(provider.close)
+        events = provider.events()
+        for _ in range(34):
+            await session.push(_audio_message(_pcm(5, 480), turn_complete=True))
+            self.assertEqual((await anext(events)).kind, "audio")
+            self.assertEqual((await anext(events)).kind, "turn_complete")
+        function = SimpleNamespace(id="after-limit", name=DELEGATE_TOOL, args={"query": "private"})
+        await session.push(_Message(tool_call=SimpleNamespace(function_calls=[function])))
+        self.assertEqual((await anext(events)).kind, "tool_call")
+        await provider.tool_result("after-limit", {"output": {"status": "queued", "run_id": "run"}})
+        self.assertEqual(len(session.tools), 1)
+        report = provider.delegation_evidence()
+        self.assertEqual(report, {
+            "truncated": True, "events": [{"event": "model_audio"}, {"event": "turn_complete"}] * 32,
+        })
+        report["events"][0].clear()
+        self.assertEqual(provider.delegation_evidence()["events"][0], {"event": "model_audio"})
+
     def test_structural_port_and_gateway_stay_separate(self):
         provider = GeminiLiveProvider(env={})
         for name in (

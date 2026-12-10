@@ -125,9 +125,10 @@ transcripts out of reports.
    the delegated request contains no proposed answer. Require exactly one
    Hermes dispatch (a single `POST /v1/runs`, accepted). Correlate the AVI run
    receipt with its Hermes run locally.
-3. Verify the order locally. Hermes completes that run, AVI delivers its
-   matching `completed` result to the voice model, then the model begins
-   its answer. Require exactly the returned word, audible in English.
+3. Compare the [adapter's local evidence](#local-adapter-evidence) with the
+   Hermes completion and what the listener heard. Require a matched
+   `completed` result send to return before the next usable model audio.
+   Require exactly the returned word, audible in English.
    Have the listener identify what they heard before viewing the result.
    Reject any new speech between cutoff and result delivery, including
    acknowledgments after a receipt or pending status.
@@ -136,6 +137,31 @@ transcripts out of reports.
    ID, completed status and identical retained word, still exactly one
    dispatch. Avoid reload, re-pairing or a second spoken request. Select
    **Disconnect** after checking.
+
+### Local adapter evidence
+
+An in-process observer can read `GeminiLiveProvider.delegation_evidence()`
+on the session's adapter, including after it closes. The snapshot holds
+the first 64 ordered observations and a `truncated` flag. Use a complete
+trace for a verdict. AVI keeps the trace in memory. The snapshot contains
+fixed labels and session-local numbers only.
+
+| Observation | What the adapter observed |
+| --- | --- |
+| `send_started` with `admission`, `pending`, `error`, `unmatched` or `no_result` | A reply other than a matched completed answer |
+| `send_started` with `completed` | The result lookup returned a nonblank answer for the requested run. The local `run` number groups replies for that run. |
+| `send_returned`, `send_failed` or `send_cancelled` | The local SDK call returned, raised or was cancelled. Match it to `send_started` by its `send` number. |
+| `model_audio` | The adapter received usable PCM. It records the first chunk in each consecutive span, even if that chunk later gets dropped or flushed. |
+| `interrupted`, `suppressed_audio`, `turn_complete` | Interruption observed, stale chunks skipped during the hold, and the turn boundary that releases the hold |
+
+Use the matching `send_returned` to compare local SDK return with local
+audio arrival. Audio during the send makes the ordering inconclusive. The
+trace cannot establish provider receipt, consumption, generation time or
+audibility. The dedicated live trial still needs the exact blind word,
+the Hermes run and dispatch checks, and the same result after reconnect.
+The current delegation prompt asks the voice model to acknowledge the
+request aloud. Any such speech after cutoff and before the completed
+result fails this trial.
 
 ### Offline protocol review
 

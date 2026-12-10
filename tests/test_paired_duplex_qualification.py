@@ -149,7 +149,7 @@ class PairedDuplexQualification(unittest.IsolatedAsyncioTestCase):
                 await send(incoming, {"protocol": "avip/1", "type": "agent.run.authenticate",
                                       "token": self.grant})
                 self.assertEqual((await reply(outgoing))["type"], "agent.run.authenticated")
-                yield incoming, outgoing, live
+                yield incoming, outgoing, live, provider
 
     async def downlink(self, outgoing, marker):
         frame = unpack_frame((await outgoing.get())["bytes"])
@@ -188,7 +188,7 @@ class PairedDuplexQualification(unittest.IsolatedAsyncioTestCase):
 
     async def qualify(self, *, send_hook=None):
         async with asyncio.timeout(8):
-            async with self.socket(send_hook=send_hook) as (incoming, outgoing, live):
+            async with self.socket(send_hook=send_hook) as (incoming, outgoing, live, provider):
                 speaker = await self.interrupt(incoming, outgoing, live)
                 delegated = self.timing.now()
                 await live.call("ask", DELEGATE_TOOL, query=QUERY)
@@ -218,12 +218,23 @@ class PairedDuplexQualification(unittest.IsolatedAsyncioTestCase):
                 self.intervals["resultAudioPushToEnqueue"] = self.timing.now() - result_audio
                 self.assertEqual(speaker.generation, 1)
                 self.assertTrue(speaker.queued == [_pcm(44, 320)], "Stale playback after flush")
+                evidence = provider.delegation_evidence()
+                self.assertFalse(evidence["truncated"])
+                trace = evidence["events"]
+                replies = [row for row in trace if row["event"] == "send_started"]
+                self.assertEqual([row["reply"] for row in replies], ["admission", "completed", "completed"])
+                self.assertEqual({row["run"] for row in replies}, {1})
+                replay_returned = trace.index({"event": "send_returned", "send": replies[-1]["send"]})
+                audio_indices = [i for i, row in enumerate(trace) if row["event"] == "model_audio"]
+                self.assertEqual(len(audio_indices), 2)
+                self.assertGreater(audio_indices[-1], replay_returned)
+                self.assertIn({"event": "suppressed_audio"}, trace)
 
-            async with self.socket(lookup="recent") as (incoming, outgoing, _):
+            async with self.socket(lookup="recent") as (incoming, outgoing, _, _):
                 await send(incoming, {"protocol": "avip/1", "type": "agent.run.recent"})
                 self.assertEqual((await reply(outgoing))["runs"],
                                  [{"run_id": run_id, "state": "completed"}])
-            async with self.socket(lookup="result") as (incoming, outgoing, _):
+            async with self.socket(lookup="result") as (incoming, outgoing, _, _):
                 await send(incoming, {"protocol": "avip/1", "type": "agent.run.result", "run_id": run_id})
                 saved = await reply(outgoing)
                 self.assertEqual(saved["type"], "agent.run.result")
@@ -278,7 +289,7 @@ class PairedDuplexQualification(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(elapsed, 42_653)  # Authentication and reread are excluded.
 
     async def test_healthy_voice_cannot_dispatch_with_an_unsafe_hermes_profile(self):
-        async with asyncio.timeout(5), self.socket() as (_, _, live):
+        async with asyncio.timeout(5), self.socket() as (_, _, live, _):
             self.hermes.terminal_enabled = True
             await live.call("unsafe", DELEGATE_TOOL, query=QUERY)
             response = await live.responses.get()
