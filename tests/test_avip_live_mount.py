@@ -5,8 +5,10 @@ Credentialed coverage skips unless ``GEMINI_API_KEY`` is set. A key without
 the key, PCM, or a resumption handle.
 """
 import asyncio
+import base64
 import copy
 import json
+import math
 import os
 from contextlib import contextmanager, suppress
 from functools import partial
@@ -38,6 +40,7 @@ from avi.providers.mount import (
     resolve_voice_mount,
 )
 from avi.transports.base import TransportDisconnected
+from avi.telemetry import SESSION_CLOCK_TEXT, WALL_CLOCK_TEXT, MEDIA_CLOCK_TEXT
 from test_avip_websocket import connection, send, send_frame
 
 
@@ -284,7 +287,73 @@ class VoiceMountTests(unittest.TestCase):
 
 
 class ProviderBridgeTests(unittest.IsolatedAsyncioTestCase):
-    def _session(self, transport, provider, available=AUDIO, limits=None, clock=None):
+    def _assert_safe_provider_report(self, report, *payloads):
+        number = (int, float)
+        optional_number = (int, float, type(None))
+        distribution = {
+            "count": int, "min": optional_number, "max": optional_number,
+            "mean": optional_number, "p50": optional_number, "p95": optional_number,
+            "approximate": False, "sampleCap": 4096,
+            "histogram": [{"leMs": edge, "count": int}
+                          for edge in (5, 10, 20, 40, 80, 160, 320, 640, 1280, None)],
+        }
+        schema = {
+            "schema": "avi.voice-telemetry/1", "path": "provider", "client": "gateway",
+            "scenario": "gemini-live", "sessionId": str,
+            "clocks": {
+                "session": {"name": "local", "unit": "ms", "scope": "page-or-process",
+                            "comparableAcrossHosts": False, "description": SESSION_CLOCK_TEXT},
+                "wall": {"unit": "ms", "scope": "unix-epoch", "comparableAcrossHosts": False,
+                         "anchorSessionMs": number, "anchorWallMs": number,
+                         "description": WALL_CLOCK_TEXT},
+                "media": {"unit": "us", "scope": "avip-sender", "comparableAcrossHosts": False,
+                          "description": MEDIA_CLOCK_TEXT},
+            },
+            "marks": {name: {"sessionMs": number}
+                      for name in ("session-start", "first-uplink", "first-downlink")},
+            "intervalsMs": dict.fromkeys(("captureToSession", "captureToUplink", "sessionToUplink",
+                                         "uplinkToDownlink", "uplinkToAudible", "downlinkToAudible"),
+                                        optional_number),
+            "counters": dict.fromkeys(("uplinkFrames", "downlinkFrames", "playbackFrames",
+                                      "captureDrops", "transmitDrops", "speakerDrops",
+                                      "timeouts", "queueFull"), int),
+            "buffer": {"depthFrames": number, "depthMaxFrames": number, "uplinkQueuedBytesMax": None,
+                       "jitter": distribution, "sinkHighWater": None, "sinkConsumed": None},
+            "e2e": {"scope": "provider", "method": "unmeasured", "playbackObservation": "schedule-only",
+                    "unit": "ms", "clock": "session", "uplinkToDownlink": distribution,
+                    "uplinkToAudible": distribution},
+            "cost": dict.fromkeys(("provider", "currency", "inputTokens", "outputTokens",
+                                   "audioInputSeconds", "audioOutputSeconds", "amount")),
+            "timeouts": [],
+        }
+
+        def check(value, expected):
+            if isinstance(expected, dict):
+                self.assertIs(type(value), dict)
+                self.assertEqual(set(value), set(expected))
+                for key in expected:
+                    check(value[key], expected[key])
+            elif isinstance(expected, list):
+                self.assertIs(type(value), list)
+                self.assertEqual(len(value), len(expected))
+                for item, shape in zip(value, expected, strict=True):
+                    check(item, shape)
+            elif isinstance(expected, (type, tuple)):
+                self.assertIn(type(value), expected if isinstance(expected, tuple) else (expected,))
+                if type(value) in number:
+                    self.assertTrue(math.isfinite(value) and value >= 0)
+            else:
+                self.assertIs(type(value), type(expected))
+                self.assertEqual(value, expected)
+
+        check(report, schema)
+        self.assertRegex(report["sessionId"], r"^s[0-9a-f]{32}$")
+        rendered = json.dumps(report)
+        for payload in payloads:
+            for encoded in (payload.hex(), base64.b64encode(payload).decode(), json.dumps(list(payload))):
+                self.assertNotIn(encoded, rendered)
+
+    def _session(self, transport, provider, available=AUDIO, limits=None, clock=None, telemetry_clock=None):
         kwargs = {}
         if clock is not None:
             kwargs["monotonic"] = clock.monotonic
@@ -294,6 +363,7 @@ class ProviderBridgeTests(unittest.IsolatedAsyncioTestCase):
             SessionLimits() if limits is None else limits,
             available,
             provider=provider,
+            clock=telemetry_clock,
             telemetry_path="provider" if provider is not None else "mock-mirror",
             telemetry_scenario="gemini-live" if provider is not None else "gateway",
             **kwargs,
@@ -324,12 +394,12 @@ class ProviderBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.telemetry_report["path"], "mock-mirror")
 
     async def test_uplink_is_forwarded_and_downlink_is_provider_audio(self):
-        uplink = b"\x11\x22\x33\x44"
-        downlink = b"\x55\x66"
+        uplink = bytes.fromhex("11223344a1b2c3d405162738495a6b7c")
+        downlink = bytes.fromhex("556677889abcdef01032547698badcfe")
         fake = FakeProvider()
         fake.reply = downlink
         transport = Gate()
-        session = self._session(transport, fake)
+        session = self._session(transport, fake, telemetry_clock=lambda: 123_456.5566)
         task = asyncio.create_task(session.run())
         try:
             ready = await self._ready(transport)
@@ -351,14 +421,29 @@ class ProviderBridgeTests(unittest.IsolatedAsyncioTestCase):
             await task
         self.assertTrue(fake.closed)
         self.assertEqual(_provider_tasks(), [])
-        report = json.dumps(session.telemetry_report)
+        report = session.telemetry_report
         self.assertEqual(session.telemetry_report["path"], "provider")
         self.assertEqual(session.telemetry_report["scenario"], "gemini-live")
         self.assertEqual(session.telemetry_report["e2e"]["scope"], "provider")
         self.assertEqual(session.telemetry_report["counters"]["uplinkFrames"], 1)
         self.assertEqual(session.telemetry_report["counters"]["downlinkFrames"], 1)
-        self.assertNotIn(uplink.hex(), report)
-        self.assertNotIn(downlink.hex(), report)
+        self.assertIn("5566", json.dumps(report))  # A legitimate clock value, not PCM.
+        self._assert_safe_provider_report(report, uplink, downlink)
+        for payload in (uplink, downlink):
+            contaminated = copy.deepcopy(report)
+            contaminated["sessionId"] = "s" + payload.hex()  # Valid shape, leaked full PCM.
+            with self.assertRaisesRegex(AssertionError, "unexpectedly found"):
+                self._assert_safe_provider_report(contaminated, uplink, downlink)
+            for leaked in (payload, payload.hex(), base64.b64encode(payload).decode(), list(payload)):
+                with self.subTest(leak_type=type(leaked).__name__):
+                    contaminated = copy.deepcopy(report)
+                    contaminated["clocks"]["wall"]["anchorWallMs"] = leaked
+                    with self.assertRaises(AssertionError):
+                        self._assert_safe_provider_report(contaminated, uplink, downlink)
+        contaminated = copy.deepcopy(report)
+        contaminated["marks"]["first-downlink"]["pcm"] = "5566"
+        with self.assertRaises(AssertionError):
+            self._assert_safe_provider_report(contaminated, uplink, downlink)
 
     async def test_interrupt_flushes_queued_audio_and_the_next_response_plays(self):
         from avip_client.playback import PlaybackBuffer
