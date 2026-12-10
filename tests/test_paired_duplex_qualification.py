@@ -40,6 +40,7 @@ class HermesFixture:
         self.posts = []
         self.polls = 0
         self.terminal_enabled = False
+        self.completion = None
 
     def respond(self, request):
         match request.method, request.url.path:
@@ -53,6 +54,10 @@ class HermesFixture:
                 return httpx.Response(202, json={"run_id": HANDLE, "status": "started"})
             case "GET", path if path == f"/v1/runs/{HANDLE}":
                 self.polls += 1
+                if self.completion is not None and not self.completion.is_set():
+                    return httpx.Response(200, json={
+                        "object": "hermes.run", "run_id": HANDLE, "status": "running",
+                    })
                 return httpx.Response(200, json={
                     "object": "hermes.run", "run_id": HANDLE,
                     "status": "completed", "output": RESULT,
@@ -187,6 +192,52 @@ class PairedDuplexQualification(unittest.IsolatedAsyncioTestCase):
         report = await self.qualify()
         if os.getenv("AVI_PAIRED_TIMINGS") == "1":
             print(json.dumps(report, sort_keys=True))
+
+    async def test_pending_run_survives_voice_disconnect_and_control_reconnect(self):
+        # The fixture will not report completion until this barrier is released.
+        self.hermes.completion = asyncio.Event()
+        async with asyncio.timeout(8):
+            async with self.socket() as (incoming, outgoing, live, _):
+                await self.interrupt(incoming, outgoing, live)
+                # Scripted pre-result marker represents an acknowledgment, not speech.
+                await live.push(_audio_message(_pcm(55, 480), turn_complete=True))
+                await self.downlink(outgoing, 55)
+                await live.call("ask-pending", DELEGATE_TOOL, query=QUERY)
+                receipt = await live.responses.get()
+                run_id = receipt["response"]["output"]["run_id"]
+                self.assertEqual(len(self.hermes.posts), 1)
+                # Explicitly poll the fake executor before disconnecting.
+                await self.runtime.runs.recover(startup=False)
+                self.assertGreater(self.hermes.polls, 0)
+                await send(incoming, {"protocol": "avip/1", "type": "agent.run.status", "run_id": run_id})
+                pending = await reply(outgoing)
+                self.assertEqual(pending["state"], "running")
+                self.assertEqual(pending["dispatch"], "accepted")
+
+            # A new control socket uses the same fixture grant; the voice session ended.
+            async with self.socket(lookup="recent") as (incoming, outgoing, _, _):
+                await send(incoming, {"protocol": "avip/1", "type": "agent.run.recent"})
+                self.assertEqual((await reply(outgoing))["runs"], [{"run_id": run_id, "state": "running"}])
+                await send(incoming, {"protocol": "avip/1", "type": "agent.run.result", "run_id": run_id})
+                pending_result = await reply(outgoing)
+                self.assertEqual(pending_result["status"]["state"], "running")
+                self.assertIsNone(pending_result["result"])
+                self.assertEqual(len(self.hermes.posts), 1)
+                self.hermes.completion.set()
+                await self.runtime.runs.recover(startup=False)
+                await send(incoming, {"protocol": "avip/1", "type": "agent.run.result", "run_id": run_id})
+                result = await reply(outgoing)
+                self.assertEqual(result["status"]["run_id"], run_id)
+                self.assertEqual(result["status"]["state"], "completed")
+                self.assertEqual(result["result"], RESULT)
+                self.assertTrue(result["retained"])
+
+            # A new voice session receives a staged marker after recovery. This
+            # does not claim that the original provider session was resumed.
+            async with self.socket() as (_, outgoing, live, _):
+                await live.push(_audio_message(_pcm(44, 480), turn_complete=True))
+                await self.downlink(outgoing, 44)
+            self.assertEqual(self.hermes.posts, [(run_id, {"input": QUERY})])
 
     async def test_paired_workspace_recovers_redacted_synthetic_evidence(self):
         request = {"protocol": "avip/1", "type": "agent.run.evidence"}

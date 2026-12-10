@@ -9,7 +9,7 @@ python -m pip install -e '.[dev,gemini-live,hermes]'
 python -m unittest discover -s tests -p 'test_paired_duplex_qualification.py' -v
 ```
 
-Expect five passes and one skipped loopback preflight. The test uses temporary
+Expect seven passes and one skipped loopback preflight. The test uses temporary
 pairing state and SQLite databases. It serves `/voice` in process, redeems
 a one-use challenge at `/voice/pair`, and drives the browser's AVIP messages
 through `/ws/avip`. No microphone, model account or running server is needed.
@@ -22,11 +22,16 @@ through `/ws/avip`. No microphone, model account or running server is needed.
   fixture exposes a tool-free profile, accepts the task and supplies a
   completed result on polling. AVI must return that result to Live before
   the fixture emits result audio. Enabling a terminal tool must block dispatch.
-- Redelivery of the same provider call after completion must leave exactly
-  one Hermes POST keyed by the AVI run ID. Two new control sockets reuse
-  the tab grant for **Find my runs** and **Read result**. Both must identify
-  the original run, with the same retained answer. A fresh spoken request
-  or a new pairing has a different identity.
+- A separate test holds the synthetic executor in `running`, disconnects the
+  voice socket, and authenticates a new control socket with the same grant.
+  The control socket reads the pending run, releases the fixture, and reads
+  the completed result. The test requires one Hermes POST and the same run ID.
+  It stages PCM markers before and after recovery in separate voice sessions.
+  These markers are not speech and do not resume the first voice session.
+- The completed-history test redelivers the same provider call after completion
+  and uses two new control sockets for **Find my runs** and **Read result**.
+  It checks the original run and retained answer with one Hermes POST. A fresh
+  spoken request or a new pairing has a different identity.
 
 The English prompt and expected answer are text at the tool boundary.
 Synthetic PCM markers prove transport and ordering. Speech understanding,
@@ -119,24 +124,29 @@ transcripts out of reports.
    **Start session**. Once ready, say “Count slowly from one to ten.”
    Keep the microphone open. While the count is audible, interrupt with
    “Stop counting. Ask Hermes for this trial’s code word. Wait for the
-   result, then say only that word.”
+   result. You may briefly acknowledge the request, then say the returned word.”
 2. Confirm the count stops and stays stopped. Note the first audible reply
-   and the interruption delay separately from the Hermes wait. Check that
+   and the interruption delay separately from the Hermes wait. Allow at most
+   one brief, honest acknowledgment. Reject repeated acknowledgments, guesses,
+   internal tool chatter, or a count that continues or resumes. Check that
    the delegated request contains no proposed answer. Require exactly one
    Hermes dispatch (a single `POST /v1/runs`, accepted). Correlate the AVI run
    receipt with its Hermes run locally.
 3. Compare the [adapter's local evidence](#local-adapter-evidence) with the
    Hermes completion and what the listener heard. Require a matched
-   `completed` result send to return before the next usable model audio.
-   Require exactly the returned word, audible in English.
+   `completed` result send to return before the adapter observes answer audio.
+   Require the exact returned word to be audible in English after the result.
    Have the listener identify what they heard before viewing the result.
-   Reject any new speech between cutoff and result delivery, including
-   acknowledgments after a receipt or pending status.
+   Record the acknowledgment and answer separately. The adapter trace does not
+   identify audio content. Use independent listening or separately validated
+   content evidence to identify each utterance.
 4. End the voice session. In the same tab with the same grant, reconnect
    through **Find my runs** and **Read result**. Require the same AVI run
    ID, completed status and identical retained word, still exactly one
    dispatch. Avoid reload, re-pairing or a second spoken request. Select
-   **Disconnect** after checking.
+   **Disconnect** after checking. This is a post-completion lookup over a new
+   control connection. It does not test recovery while the run is pending or
+   resumption of the voice provider session.
 
 ### Local adapter evidence
 
@@ -155,9 +165,8 @@ The check only reads local observations and does not dispatch a task.
 No evidence also covers an empty or evicted trace. The final snapshot is
 taken when the socket closes and can miss a send still in progress.
 An unavailable or truncated trace cannot establish ordering. The audio
-label records adapter input after the
-SDK send returned. It does not establish speech generation time,
-provider consumption or audible playback.
+label records when the adapter observed usable PCM. It does not establish
+speech generation time, provider consumption, audio content, or audible playback.
 
 | Observation | What the adapter observed |
 | --- | --- |
@@ -172,9 +181,13 @@ audio arrival. Audio during the send makes the ordering inconclusive. The
 trace cannot establish provider receipt, consumption, generation time or
 audibility. The dedicated live trial still needs the exact blind word,
 the Hermes run and dispatch checks, and the same result after reconnect.
-The current delegation prompt asks the voice model to acknowledge the
-request aloud. Any such speech after cutoff and before the completed
-result fails this trial.
+The delegation prompt asks the voice model to acknowledge the request aloud.
+A brief, honest acknowledgment can precede the result. The trace cannot
+classify that audio as an acknowledgment, answer, guess, or internal chatter.
+It also cannot prove that the model did not generate an answer before the send.
+Record client playback and listener observations separately from adapter order.
+If the evidence cannot establish the required ordering or content, report the
+sequence as unverified.
 
 ### Offline protocol review
 
@@ -184,16 +197,17 @@ automated PCM tests above.
 
 | Observation | Expected verdict |
 | --- | --- |
-| One dispatch, matching completed result delivered, exact word audible afterward, same run and word on reconnect | Pass the sequence check |
+| One brief honest acknowledgment, one dispatch, matched completed result sent before locally observed answer audio, exact word audible afterward, same run and word on later lookup | Pass the sequence check |
 | Prompt leaks the word, or the model proposes a guess that Hermes echoes | Fail even if the words match |
-| Model generates new speech before result delivery, even if playback is delayed or the guess is correct | Fail |
+| Answer or guess is spoken before result delivery, repeated acknowledgments or internal tool chatter are heard | Fail |
 | Count continues or resumes, answer differs, or only text appears | Fail |
-| Zero or multiple dispatches, wrong run, or reconnect changes the result or submits again | Fail |
+| Zero or multiple dispatches, wrong run, or later lookup changes the result or submits again | Fail |
 | Result delivery order, dispatch count, build identity or provider execution cannot be established | Unverified |
 
 Report the commit, platform, voice and Hermes API providers, playback
 overlap, cutoff, dispatch count, result ordering, audible match and reconnect
-match. Record each missing observation as **unverified**. A controlled
+match. Report adapter ordering, client playback and listener evidence separately.
+Record each missing observation as **unverified**. A controlled
 Hermes fixture can exercise voice delivery of a supplied result. The JEV-33
 prerecorded cohort evaluates replayed input. Reserve a **live English
 full-duplex + Hermes pass** for an observed real-mic trial with actual voice
