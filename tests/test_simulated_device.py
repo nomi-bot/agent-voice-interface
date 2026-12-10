@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -34,6 +35,10 @@ class SimulatedDeviceTests(unittest.IsolatedAsyncioTestCase):
             store, credentials, SimulatedDeviceBackend(battery_percent=37, connected=False),
             backend_scope="device-sim", admissions_open=True, legacy_cutover=cutover,
         )
+        submit = self.enterContext(patch.object(
+            SimulatedDeviceBackend, "submit", autospec=True,
+            side_effect=SimulatedDeviceBackend.submit,
+        ))
         runtime = DurableRuntime(
             credentials, runs, VoiceToolJournal(root / "calls.sqlite"), cutover,
             frozenset({"device.status"}),
@@ -68,6 +73,32 @@ class SimulatedDeviceTests(unittest.IsolatedAsyncioTestCase):
             retained = await reply(outgoing)
             self.assertEqual(retained["result"], expected)
             self.assertEqual(retained["status"]["run_id"], run_id)
+
+        # A new control connection must authenticate again and read the stored
+        # result without submitting another device operation.
+        async with connection() as (incoming, outgoing):
+            self.assertEqual((await outgoing.get())["type"], "websocket.accept")
+            await send_frame(incoming, text=session_start(
+                request_id="reconnect", device_id="headless-sim",
+                capabilities={"durable_runs": True},
+            ))
+            self.assertEqual((await reply(outgoing))["type"], "session.ready")
+            request = {"protocol": "avip/1", "type": "agent.run.result", "run_id": run_id}
+            await send(incoming, request)
+            self.assertEqual((await reply(outgoing))["code"], "access_denied")
+            await send(incoming, {"protocol": "avip/1", "type": "agent.run.authenticate", "token": token})
+            self.assertEqual((await reply(outgoing))["type"], "agent.run.authenticated")
+            await send(incoming, request)
+            retained = await reply(outgoing)
+            self.assertEqual(retained["status"]["run_id"], run_id)
+            self.assertEqual(retained["status"]["state"], "completed")
+            self.assertEqual(retained["result"], expected)
+            self.assertTrue(retained["retained"])
+        await runs.recover(startup=False)
+        self.assertEqual(submit.call_count, 1)
+        self.assertEqual(submit.call_args.kwargs["correlation_id"], run_id)
+        with sqlite3.connect(root / "runs.sqlite") as db:
+            self.assertEqual(db.execute("SELECT run_id, result FROM durable_runs").fetchall(), [(run_id, expected)])
 
     async def test_only_exact_status_is_supported_even_with_broader_gateway_approval(self):
         backend = SimulatedDeviceBackend(battery_percent=100, connected=True)
