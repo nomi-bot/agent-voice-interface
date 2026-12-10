@@ -18,6 +18,7 @@ from avi.core.avip_session import AvipSession
 from avi.core.session import ControlSession, SessionLimits
 from avi.core.durable_auth import AccessDenied
 from avi.core.durable_controls import DurableControls
+from avi.core.delegation_view import DelegationViews
 from avi.core.durable_store import AdmissionsClosed, RunConflict
 from avi.core.lifecycle import VoiceSessionState
 from avi.core.voice_delegation import VoiceToolSession
@@ -30,6 +31,7 @@ from avi.transports.websocket import WebSocketTransport
 async def lifespan(app: FastAPI):
     app.state.active_sessions = 0
     app.state.avip_sessions = set()
+    app.state.delegation_views = DelegationViews()
     yield
 
 
@@ -259,7 +261,10 @@ async def avip_session(websocket: WebSocket):
         controls = None
         voice_tools_factory = None
         if runtime is not None:
-            controls = DurableControls(runtime.runs, runtime.credentials, approve_query=runtime.approve_query)
+            controls = DurableControls(
+                runtime.runs, runtime.credentials, approve_query=runtime.approve_query,
+                evidence=websocket.app.state.delegation_views,
+            )
 
             approve_voice = (runtime.approve_voice if getattr(websocket.app.state, "pairing", None)
                              else runtime.approve_query)
@@ -284,6 +289,7 @@ async def avip_session(websocket: WebSocket):
             downlink_backlog_bytes=voice.downlink_backlog_bytes,
             durable_controls=controls,
             voice_tools_factory=voice_tools_factory,
+            delegation_views=websocket.app.state.delegation_views,
         )
         sessions = getattr(websocket.app.state, "avip_sessions", None)
         if sessions is not None:

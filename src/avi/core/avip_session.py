@@ -169,6 +169,7 @@ class AvipSession:
                  elicit: str | None = None,
                  downlink_backlog_bytes: int = MAX_BACKLOG_BYTES,
                  voice_tools_factory: Callable[[str, AuthenticatedConnection | None, VoiceProvider], VoiceToolSession] | None = None,
+                 delegation_views=None,
                  monotonic: Callable[[], float] | None = None,
                  sleeper: Callable[[float], Awaitable[None]] | None = None):
         self.transport = transport
@@ -188,6 +189,8 @@ class AvipSession:
         self._downlink_backlog_bytes = downlink_backlog_bytes
         self._voice_tools_factory = voice_tools_factory
         self._voice_tools: VoiceToolSession | None = None
+        self._delegation_views = delegation_views
+        self._evidence_connection = None
         self._turn_index = 0
         self._monotonic = time.monotonic if monotonic is None else monotonic
         self._sleeper = asyncio.sleep if sleeper is None else sleeper
@@ -433,6 +436,15 @@ class AvipSession:
                         await self._send(reply)
                     else:
                         await self._send(reply, authorize=lambda: controls.authorize_delivery(message["type"]))
+                        if (reply["type"] == "agent.run.authenticated"
+                                and self._provider_open and self._delegation_views is not None):
+                            try:
+                                controls.authorize_delivery("agent.run.evidence")
+                            except AccessDenied:
+                                pass
+                            else:
+                                self._evidence_connection = controls.connection
+                                self._delegation_views.attach(self._evidence_connection, self.provider)
             except AccessDenied:
                 # End this response sequence. Never send its remaining replay
                 # events or advance the cursor once the grant no longer applies.
@@ -763,6 +775,8 @@ class AvipSession:
             except Exception:
                 logger.exception("voice telemetry report failed")
             try:
+                if self._delegation_views is not None and self._evidence_connection is not None:
+                    self._delegation_views.detach(self._evidence_connection, self.provider)
                 self._end_voice_session(ending)
             finally:
                 try:

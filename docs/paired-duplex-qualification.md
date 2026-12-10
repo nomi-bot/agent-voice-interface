@@ -146,6 +146,19 @@ the first 64 ordered observations and a `truncated` flag. Use a complete
 trace for a verdict. AVI keeps the trace in memory. The snapshot contains
 fixed labels and session-local numbers only.
 
+The paired workspace's **Agents** view can check a fixed-label summary for
+the latest voice session authenticated with that pairing grant. The gateway
+retains at most 16 grant-scoped summaries in memory for reconnects. A newer
+voice session for the same grant replaces the previous one. A restart or
+eviction removes the summary. Revoked or expired grants cannot read it.
+The check only reads local observations and does not dispatch a task.
+No evidence also covers an empty or evicted trace. The final snapshot is
+taken when the socket closes and can miss a send still in progress.
+An unavailable or truncated trace cannot establish ordering. The audio
+label records adapter input after the
+SDK send returned. It does not establish speech generation time,
+provider consumption or audible playback.
+
 | Observation | What the adapter observed |
 | --- | --- |
 | `send_started` with `admission`, `pending`, `error`, `unmatched` or `no_result` | A reply other than a matched completed answer |

@@ -548,6 +548,7 @@ async function startSession() {
     return;
   }
 
+  if (attempt.usingPair) attempt.evidenceGeneration = runs.beginEvidenceSession();
   byId("activity-list").replaceChildren();
   byId("activity-list").hidden = true;
   byId("activity-empty").hidden = false;
@@ -650,6 +651,7 @@ async function startSession() {
     }
   } finally {
     attempt.grant = null;
+    if (attempt.usingPair) runs.finishEvidenceSession(attempt.evidenceGeneration);
     if (voice === session) {
       if (setup === attempt) setup = null;
       renderSession();

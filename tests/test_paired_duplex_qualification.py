@@ -16,6 +16,7 @@ from avi.agents.hermes import HermesAgentAdapter
 from avi.agents.hermes_durable import HermesDurableBackend
 from avi.agents.hermes_http import HermesHttpTransport
 from avi.core.voice_delegation import DELEGATE_TOOL, RESULT_TOOL
+from avi.core.durable_auth import RunPermission
 from avi.local_gateway import open_runtime
 from avi.main import app
 from avi.pairing import Pairing, create_code
@@ -101,6 +102,7 @@ class PairedDuplexQualification(unittest.IsolatedAsyncioTestCase):
             directory, backend=HermesDurableBackend(HermesAgentAdapter(transport)),
             owner="fixture", scope="offline", queries=[], read_only=False, grant_seconds=120,
         ))
+        self.runtime = runtime
         await self.enterAsyncContext(app.router.lifespan_context(app))
         self.enterContext(patch.object(app.state, "durable_runtime", runtime, create=True))
         pairing = Pairing(directory, runtime.credentials, 120)
@@ -185,6 +187,66 @@ class PairedDuplexQualification(unittest.IsolatedAsyncioTestCase):
         report = await self.qualify()
         if os.getenv("AVI_PAIRED_TIMINGS") == "1":
             print(json.dumps(report, sort_keys=True))
+
+    async def test_paired_workspace_recovers_redacted_synthetic_evidence(self):
+        request = {"protocol": "avip/1", "type": "agent.run.evidence"}
+        other_grant = self.runtime.credentials.issue(
+            "fixture", set(RunPermission), trusted_text=True,
+        )
+        async with asyncio.timeout(5), self.socket() as (incoming, outgoing, live, provider):
+            await send(incoming, request)
+            self.assertEqual((await reply(outgoing))["state"], "none")
+            await live.call("synthetic-submit", DELEGATE_TOOL, query=QUERY)
+            receipt = await live.responses.get()
+            run_id = receipt["response"]["output"]["run_id"]
+            await live.call("synthetic-read", RESULT_TOOL, run_id=run_id)
+            await live.responses.get()
+            await send(incoming, request)
+            self.assertEqual((await reply(outgoing))["state"], "sent")
+            await live.push(_audio_message(_pcm(44, 480), turn_complete=True))
+            await self.downlink(outgoing, 44)
+            await send(incoming, request)
+            response = await reply(outgoing)
+            self.assertEqual(response, {"protocol": "avip/1", "type": "agent.run.evidence", "state": "audio"})
+            for private in (QUERY, RESULT, run_id, "synthetic-read", self.grant):
+                self.assertNotIn(private, json.dumps(response))
+
+            original_grant = self.grant
+            self.grant = other_grant
+            async with self.socket(lookup="result") as (other_in, other_out, _, _):
+                await send(other_in, request)
+                self.assertEqual((await reply(other_out))["state"], "none")
+            self.grant = self.runtime.credentials.issue(
+                "fixture", set(RunPermission), trusted_text=False,
+            )
+            async with self.socket(lookup="result") as (other_in, other_out, _, _):
+                await send(other_in, request)
+                self.assertEqual((await reply(other_out))["code"], "access_denied")
+            self.grant = self.runtime.credentials.issue(
+                "fixture", {RunPermission.STATUS}, trusted_text=True,
+            )
+            async with self.socket(lookup="result") as (other_in, other_out, _, _):
+                await send(other_in, request)
+                self.assertEqual((await reply(other_out))["code"], "access_denied")
+            self.grant = original_grant
+
+        async with self.socket(lookup="result") as (reconnected_in, reconnected_out, _, _):
+            await send(reconnected_in, request)
+            self.assertEqual((await reply(reconnected_out))["state"], "audio")
+            self.runtime.credentials.revoke(self.grant)
+            await send(reconnected_in, request)
+            self.assertEqual((await reply(reconnected_out))["code"], "access_denied")
+        self.assertEqual(len(self.hermes.posts), 1)
+        async with connection(origin=ORIGIN) as (incoming, outgoing):
+            await outgoing.get()
+            start = _start()
+            start["capabilities"] = {"durable_runs": True}
+            await send(incoming, start)
+            await reply(outgoing)
+            await send(incoming, request)
+            self.assertEqual((await reply(outgoing))["code"], "access_denied")
+            await send(incoming, {"protocol": "avip/1", "type": "agent.run.authenticate", "token": self.grant})
+            self.assertEqual((await reply(outgoing))["code"], "access_denied")
 
     async def qualify(self, *, send_hook=None):
         async with asyncio.timeout(8):
