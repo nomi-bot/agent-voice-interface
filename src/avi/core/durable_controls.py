@@ -16,6 +16,7 @@ _FIELDS = {
     "agent.run.status": {"run_id"},
     "agent.run.result": {"run_id"},
     "agent.run.recent": set(),
+    "agent.run.evidence": set(),
     "agent.run.progress": {"run_id", "after_cursor"},
     "agent.run.attach": {"run_id", "after_cursor"},
     "agent.run.cancel": {"run_id"},
@@ -30,10 +31,12 @@ class DurableControls:
     def __init__(
         self, service: DurableRunService, credentials: LoopbackCredentials, *,
         approve_query: Callable[[AuthenticatedConnection, str], bool] | None = None,
+        evidence=None,
     ):
         self._service = service
         self._credentials = credentials
         self._approve_query = approve_query
+        self._evidence = evidence
         self.connection: AuthenticatedConnection | None = None
 
     def authorize_delivery(self, operation: str) -> None:
@@ -46,6 +49,10 @@ class DurableControls:
             )
         elif operation == "agent.run.recent":
             self._credentials.require(self.connection, RunPermission.DISCOVER, RunPermission.STATUS)
+        elif operation == "agent.run.evidence":
+            self._credentials.require(self.connection, RunPermission.RESULT)
+            if not self._credentials.trusted_text(self.connection):
+                raise AccessDenied()
         else:
             self._credentials.require(self.connection, RunPermission(operation.removeprefix("agent.run.")))
 
@@ -92,6 +99,11 @@ class DurableControls:
             yield _envelope("authenticated")
             return
         self._credentials.require(self.connection)
+        if operation == "agent.run.evidence":
+            self.authorize_delivery(operation)
+            state = self._evidence.read(self.connection) if self._evidence is not None else "unavailable"
+            yield _envelope("evidence", state=state)
+            return
         if operation == "agent.run.recent":
             runs = await self._service.recent(self.connection)
             yield _envelope("recent", runs=[{"run_id": run.run_id, "state": run.state} for run in runs])

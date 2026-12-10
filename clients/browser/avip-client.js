@@ -313,6 +313,21 @@ export class AvipBrowserClient {
     }
   }
 
+  async readDelegationEvidence() {
+    if (!this.runAuthenticated || this.state !== "open") fail("invalid_run_authentication");
+    if (this.capabilities.audio_input || this.capabilities.audio_output || this._readingRun) fail("invalid_run_session");
+    this._readingRun = true;
+    try {
+      this.socket.send(JSON.stringify({protocol: PROTOCOL, type: "agent.run.evidence"}));
+      const reply = await this._withStartupDeadline(this._nextJson(), "evidence lookup");
+      if (reply.protocol !== PROTOCOL || reply.type !== "agent.run.evidence"
+          || !["none", "sent", "audio", "unavailable"].includes(reply.state)) fail("invalid_run_reply");
+      return reply.state;
+    } finally {
+      this._readingRun = false;
+    }
+  }
+
   // A dedicated, audio-free connection gives replay an exclusive reader.
   async readRun(runId, afterCursor = null) {
     if (!this.runAuthenticated || this.state !== "open") fail("invalid_run_authentication");

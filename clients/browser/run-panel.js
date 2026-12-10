@@ -73,7 +73,19 @@ export function createRunPanel({socketUrl, onVoiceOptionChanged, paired = () => 
   const attach = document.getElementById("run-attach");
   const status = document.getElementById("run-status");
   const output = document.getElementById("run-output");
+  const evidencePanel = document.getElementById("evidence-panel");
+  const evidenceButton = document.getElementById("run-evidence");
+  const evidenceStatus = document.getElementById("evidence-status");
+  const evidenceLabels = {
+    none: "No evidence available yet.",
+    sent: "Completed result send returned from the local SDK.",
+    audio: "Adapter observed model audio after the completed result send returned.",
+    unavailable: "Evidence is unavailable or incomplete.",
+  };
   let activeClient = null;
+  let activeOperation = null;
+  let evidenceGeneration = 0;
+  let evidenceBlocked = false;
   let displayedRun = null;
 
   function message(text, warning = false) {
@@ -118,13 +130,17 @@ export function createRunPanel({socketUrl, onVoiceOptionChanged, paired = () => 
   }
 
   function clearAccess() {
+    evidenceGeneration += 1;
+    evidenceBlocked = false;
     activeClient?.close();
     activeClient = null;
+    activeOperation = null;
     clearCredential();
     clearRecentRuns();
     runId.value = "";
     cursorInput.value = "0";
     resetOutput();
+    evidenceStatus.textContent = "No evidence checked yet.";
   }
 
   function takeGrant() {
@@ -134,12 +150,12 @@ export function createRunPanel({socketUrl, onVoiceOptionChanged, paired = () => 
   }
 
   async function lookup(operation) {
-    if (panel.hidden || activeClient) return;
+    if (panel.hidden || activeClient || (operation === "evidence" && evidenceBlocked)) return;
     const id = runId.value.trim();
-    if (operation !== "attach" || displayedRun !== id) resetOutput();
+    if (operation !== "evidence" && (operation !== "attach" || displayedRun !== id)) resetOutput();
     const cursor = cursorInput.valueAsNumber;
     let grant = paired() || takeGrant();
-    if (operation !== "recent" && !RUN_ID.test(id)) {
+    if (operation !== "recent" && operation !== "evidence" && !RUN_ID.test(id)) {
       message("Enter a valid run ID or choose a recent run.", true);
       runId.focus();
       return;
@@ -156,7 +172,8 @@ export function createRunPanel({socketUrl, onVoiceOptionChanged, paired = () => 
     }
     if (operation === "recent") clearRecentRuns();
     const usingPair = Boolean(paired());
-    const controls = [recent, result, attach, runList, runId, cursorInput];
+    const evidenceAtStart = evidenceGeneration;
+    const controls = [recent, result, attach, evidenceButton, runList, runId, cursorInput];
     for (const control of controls) control.disabled = true;
     message("Connecting to the task runtime…");
     const client = new AvipBrowserClient({
@@ -166,12 +183,18 @@ export function createRunPanel({socketUrl, onVoiceOptionChanged, paired = () => 
       capabilities: {durable_runs: true, ...(operation === "recent" ? {durable_run_discovery: true} : {})},
     });
     activeClient = client;
+    activeOperation = operation;
     try {
       await client.connect();
       await client.start();
       await client.authenticateRun(grant);
       grant = null;
-      if (operation === "recent") {
+      if (operation === "evidence") {
+        const state = await client.readDelegationEvidence();
+        if (client !== activeClient || evidenceAtStart !== evidenceGeneration) return;
+        evidenceStatus.textContent = evidenceLabels[state];
+        message("");
+      } else if (operation === "recent") {
         const runs = await client.recentRuns();
         if (client !== activeClient) return;
         runList.replaceChildren(
@@ -194,10 +217,14 @@ export function createRunPanel({socketUrl, onVoiceOptionChanged, paired = () => 
       }
     } catch (error) {
       if (client !== activeClient) return;
+      if (operation === "evidence" && evidenceAtStart !== evidenceGeneration) return;
       if (error.message === "invalid_run_authentication" || error.message === "access_denied") {
         clearAccess();
         if (usingPair && !client.runAuthenticated) onPairLost?.();
         message("Access denied. Check your grant and run ID.", true);
+      } else if (operation === "evidence") {
+        evidenceStatus.textContent = "Evidence could not be checked.";
+        message("Check pairing and try again.", true);
       } else {
         resetOutput();
         message(operation === "recent" ? "Could not load recent runs. Try again." :
@@ -206,9 +233,13 @@ export function createRunPanel({socketUrl, onVoiceOptionChanged, paired = () => 
     } finally {
       grant = null;
       client.close();
-      if (activeClient === client) activeClient = null;
+      if (activeClient === client) {
+        activeClient = null;
+        activeOperation = null;
+      }
       if (!activeClient) {
         for (const control of controls) control.disabled = false;
+        evidenceButton.disabled = evidenceBlocked;
       }
     }
   }
@@ -219,6 +250,7 @@ export function createRunPanel({socketUrl, onVoiceOptionChanged, paired = () => 
   });
   recent.addEventListener("click", () => void lookup("recent"));
   attach.addEventListener("click", () => void lookup("attach"));
+  evidenceButton.addEventListener("click", () => void lookup("evidence"));
   runList.addEventListener("change", () => {
     runId.value = runList.value;
     cursorInput.value = "0";
@@ -238,6 +270,7 @@ export function createRunPanel({socketUrl, onVoiceOptionChanged, paired = () => 
       }
       if (!canDelegate) choice.checked = false;
       panel.hidden = !available;
+      evidencePanel.hidden = !available || !paired();
       option.hidden = !canDelegate || Boolean(paired());
       document.getElementById("grant-field").hidden = Boolean(paired());
       document.querySelector(".grant-help").hidden = Boolean(paired());
@@ -258,5 +291,21 @@ export function createRunPanel({socketUrl, onVoiceOptionChanged, paired = () => 
 
     clearCredential,
     clearAccess,
+    beginEvidenceSession() {
+      evidenceGeneration += 1;
+      evidenceBlocked = true;
+      evidenceButton.disabled = true;
+      evidenceStatus.textContent = "No evidence checked yet.";
+      if (activeOperation === "evidence") {
+        activeClient?.close();
+        message("");
+      }
+      return evidenceGeneration;
+    },
+    finishEvidenceSession(generation) {
+      if (generation !== evidenceGeneration) return;
+      evidenceBlocked = false;
+      evidenceButton.disabled = Boolean(activeClient);
+    },
   };
 }
