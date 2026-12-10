@@ -2,6 +2,8 @@
 
 This is paced request/response traffic, not independent capture/playback or
 provider, acoustic-latency, and throughput qualification.
+By default every client must verify media after reconnecting. --transport-only
+explicitly selects a smoke check without that reconnect requirement.
 """
 import argparse
 import asyncio
@@ -74,6 +76,7 @@ class Counts:
     connections: int = 0
     sent_frames: int = 0
     verified_frames: int = 0
+    verified_reconnects: int = 0
     error: str | None = None
 
 
@@ -107,6 +110,8 @@ async def stream(url, number, counts, end, reconnect_seconds):
                     ):
                         raise ValueError("mirror mismatch")
                     counts.verified_frames += 1
+                    if sequence == 0 and counts.connections > 1:
+                        counts.verified_reconnects += 1
                     sequence += 1
                     due = max(due + FRAME_SECONDS, loop.time())
                 await asyncio.sleep(max(0, session_end - loop.time()))
@@ -129,6 +134,8 @@ def main():
     parser.add_argument("--seconds", type=float, default=1800)
     parser.add_argument("--clients", type=int, default=2)
     parser.add_argument("--reconnect-seconds", type=float, default=60)
+    parser.add_argument("--transport-only", action="store_true",
+                        help="smoke check media transport without requiring a verified reconnect")
     args = parser.parse_args()
     if not all(math.isfinite(n) and n > 0 for n in (args.seconds, args.reconnect_seconds)) or args.clients < 1:
         parser.error("durations and client count must be positive and finite")
@@ -147,6 +154,12 @@ def main():
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     elapsed = time.monotonic() - with_start
     failures = int(error is not None) + sum(c.error is not None for c in counts)
+    required_reconnects = 0 if args.transport_only else 1
+    sufficient = len(counts) == args.clients and all(
+        c.verified_frames > 0 and c.sent_frames == c.verified_frames
+        and c.verified_reconnects >= required_reconnects for c in counts
+    )
+    passed = failures == 0 and sufficient
     report = {
         "scenario": "headless Python SDK / loopback TCP / mock PCM mirror",
         "command": "python " + shlex.join(["scripts/mock_socket_soak.py", *sys.argv[1:]]),
@@ -156,9 +169,12 @@ def main():
         "started": started.isoformat(), "ended": datetime.now(timezone.utc).isoformat(),
         "elapsed_seconds": elapsed, "clock": "monotonic", "settings": vars(args),
         "clients": [asdict(c) for c in counts], "gateway_error": error,
-        "unrecoverable_failures": failures, "passed": failures == 0,
+        "qualification_mode": "transport-only" if args.transport_only else "reconnect",
+        "qualification_status": "failed" if failures else "qualified" if sufficient else "insufficient",
+        "required_verified_reconnects_per_client": required_reconnects,
+        "unrecoverable_failures": failures, "passed": passed,
         "dropped_or_unverified_frames": sum(c.sent_frames - c.verified_frames for c in counts),
-        "planned_reconnects_completed": sum(max(0, c.connections - 1) for c in counts),
+        "planned_reconnects_completed": sum(c.verified_reconnects for c in counts),
         "gateway_cpu_seconds": after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime,
         "child_peak_rss_bytes": after.ru_maxrss * (1 if sys.platform == "darwin" else 1024),
         "rss_scope": "maximum over gateway and short git metadata subprocesses",
@@ -166,7 +182,7 @@ def main():
         "provider_usage": None, "cost": None,
     }
     print(json.dumps(report, indent=2))
-    return int(failures != 0)
+    return int(not passed)
 
 
 if __name__ == "__main__":
