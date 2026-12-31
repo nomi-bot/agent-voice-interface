@@ -220,8 +220,14 @@ export function createRunPanel({socketUrl, onVoiceOptionChanged, paired = () => 
       if (operation === "evidence" && evidenceAtStart !== evidenceGeneration) return;
       if (error.message === "invalid_run_authentication" || error.message === "access_denied") {
         clearAccess();
-        if (usingPair && !client.runAuthenticated) onPairLost?.();
-        message("Access denied. Check your grant and run ID.", true);
+        if (usingPair && !client.runAuthenticated) {
+          onPairLost?.();
+          message("Access denied. Open the desktop launcher to pair for new tasks. Each pairing has its own task history.", true);
+        } else if (usingPair && (operation === "result" || operation === "attach")) {
+          message("Access denied for this pairing. Check the run ID. If you started the task in a different pairing, use Agents in the original tab if it is still paired. Check the earlier task before submitting it again.", true);
+        } else {
+          message("Access denied. Check your grant and run ID.", true);
+        }
       } else if (operation === "evidence") {
         evidenceStatus.textContent = "Evidence could not be checked.";
         message("Check pairing and try again.", true);

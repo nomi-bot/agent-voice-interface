@@ -352,16 +352,15 @@ function renderGateway() {
   updateText(byId("paired-agent"), `${agent} paired`);
   byId("trusted-bar").hidden = !pairedGrant;
   updateText(byId("session-heading"), health?.provider || "Voice session");
+  const pairHelp = "Open the desktop launcher to pair for new tasks. Each pairing has its own task history.";
   let intro = "Connect to AVI using this browser’s microphone and speaker.";
-  if (pairMessage) {
-    intro = `${pairMessage} Reopen the desktop launcher to pair again.`;
+  if (pairMessage || (localTasks && health?.trusted_text && !pairedGrant)) {
+    intro = `${pairMessage || "This tab is unpaired. Pairing does not carry over to a reload or new tab."} ${pairHelp}`;
     if (health?.provider) intro += " Google processes voice.";
   } else if (health?.provider && pairedGrant) {
     intro = "Google processes voice and delegated results. Your microphone starts when you connect.";
   } else if (health?.provider) {
     intro = `${agent} is unpaired. Google processes voice. Open AVI Gemini.command to pair.`;
-  } else if (health?.trusted_text && !pairedGrant) {
-    intro = `${agent} is unpaired. Open the desktop launcher to pair.`;
   }
   updateText(byId("session-intro"), intro);
   const mode = health?.voice;
@@ -383,8 +382,14 @@ function renderGateway() {
     (healthChecked ? "Connect to the local gateway to see voice configuration." : "Checking the gateway’s voice configuration."));
   pill("agent-tasks-state", configured && localTasks ? "Available" : health ? "Unavailable" : healthChecked ? "Offline" : "Checking",
     configured && localTasks ? "good" : "neutral");
+  let taskHelp = "Recover authorized task runs, including tasks from a previous voice session.";
+  if (health?.trusted_text || pairedGrant) {
+    taskHelp = pairedGrant
+      ? "Find or read tasks from this pairing, including earlier voice sessions in this tab."
+      : "To check a task from an earlier pairing, use Agents in the original tab if it is still paired.";
+  }
   updateText(byId("agent-tasks-description"),
-    configured && localTasks ? "Recover authorized task runs, including tasks from a previous voice session." :
+    configured && localTasks ? taskHelp :
       configured ? "Open 127.0.0.1:8000 to use local task grants." :
         health ? "Start a gateway with a durable task runtime to recover runs." : "Connect to the local gateway to check task availability.");
   updateText(byId("session-agent-summary"), mode === "live"
