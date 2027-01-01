@@ -135,3 +135,26 @@ authority, original-pair isolation and no media or write traffic. Verify a
 new voice session can explicitly attach without granting tools the result.
 Review again before enabling, widening trust or changing retention. Disable
 the flag and restart to invalidate recovery without touching durable owners.
+
+## Gate 1 partial evidence — test only, recovery remains disabled
+
+    python3 -B -m unittest discover -s tests -p test_macos_peer_credentials.py -v
+
+On Darwin 27.2.0 arm64 with Python 3.9.6, all three standalone tests passed
+outside the execution sandbox (sandbox bind returned EPERM). Other platforms
+explicitly skip. The server and spawned client each checked equal, nonzero
+local real and effective UIDs. Darwin getpeereid on the accepted and connected
+AF_UNIX sockets returned the expected peer effective UID in both directions.
+Neither endpoint learned the peer real UID.
+
+The wrong expectation, invalid descriptor, missing result and unsafe local UID
+pairs were injected. No second account was exercised. Disposable fixtures
+showed 0700 directory and 0600 socket and regular file modes. Static lstat
+checks rejected altered directory/file modes, final symlinks and a different
+file inode while the original was retained.
+
+Next gate requires independent review and negative Mac tests for race-safe
+path and socket handling, ACLs, stable local account identity and independent
+installation/database continuity. All remain unimplemented. Snapshots cannot
+exclude substitution between checks and use. Keep recovery unavailable on
+any missing proof. This harness issues no authority and has no runtime caller.
