@@ -1,6 +1,7 @@
 """Offline decision model only. Object identity stands for a live server socket.
 The local principal and consent are synthetic inputs, not authentication code.
 """
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,7 +14,9 @@ from avi.core.lifecycle import AgentRunState
 class Broker:
     """Serialized transitions. Bindings stand in for a committed enrollment table."""
 
-    def __init__(self, store, bindings, clock):
+    def __init__(self, store, bindings, clock, *, installation, current_scope):
+        # SIMULATED verified external inputs. None means proof is unavailable.
+        self.installation, self.current_scope = installation, current_scope
         self.store, self.bindings, self.clock = store, bindings, clock
         self.pending, self.live = {}, {}
 
@@ -30,14 +33,22 @@ class Broker:
         if not socket or self.clock() >= deadline or socket in self.live:
             raise AccessDenied()
         self.check(run, binding)
-        self.revoke(run)
+        self._drop_live(run)
         self.live[socket] = run, binding, self.clock() + 120
 
     def revoke(self, run):
+        self.pending.clear()  # No run is selected until approval.
+        self._drop_live(run)
+
+    def _drop_live(self, run):
         self.live = {s: v for s, v in self.live.items() if v[0] != run}
 
     def check(self, run, binding):
-        _, owner, scope = binding
+        _, owner, scope, installation = binding
+        if not self.installation or self.installation != installation:
+            raise AccessDenied()
+        if not self.current_scope or self.current_scope != scope:
+            raise AccessDenied()
         if self.bindings.get(run) != binding or self.store.intent(owner, run).backend_scope != scope:
             raise AccessDenied()
 
@@ -58,10 +69,11 @@ class Cases(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name) / "runs.sqlite3"
         self.now = 100
+        self.installation, self.scope = "install-A", "scope"
         self.bindings = {}
         self.restart()
         self.run_id, self.sibling = [self.reserve(k) for k in ("a", "b")]
-        self.binding = ("account-A", "paired-A", "scope")
+        self.binding = ("account-A", "paired-A", "scope", "install-A")
         self.bindings[self.run_id] = self.binding
         self.bindings[self.sibling] = self.binding
         self.socket = object()
@@ -73,7 +85,8 @@ class Cases(unittest.TestCase):
     def restart(self):
         self.store = SQLiteRunStore(self.path, clock=lambda: self.now,
                                     retention=Retention(history_limit=6))
-        self.b = Broker(self.store, self.bindings, lambda: self.now)
+        self.b = Broker(self.store, self.bindings, lambda: self.now,
+                        installation=self.installation, current_scope=self.scope)
 
     def authorize(self, socket):
         ref = self.b.request(socket)
@@ -96,9 +109,31 @@ class Cases(unittest.TestCase):
 
     def test_binding_must_match_persisted_owner_and_scope(self):
         for owner, scope in (("paired-B", "scope"), ("paired-A", "wrong")):
-            self.bindings[self.run_id] = ("account-A", owner, scope)
+            self.bindings[self.run_id] = ("account-A", owner, scope, "install-A")
             self.assertRaises(AccessDenied, self.authorize, object())
         self.assertEqual(self.store.intent("paired-A", self.run_id).owner, "paired-A")
+
+    def test_explicit_revoke_invalidates_unbound_requests(self):
+        refs = [self.b.request(object()) for _ in range(2)]
+        self.authorize(self.socket)
+        self.b.approve("account-A", refs.pop(), self.run_id, confirmed=True)
+        self.assertRaises(AccessDenied, self.b.read, self.socket, self.run_id)
+        self.b.revoke(self.run_id)
+        self.assertRaises(AccessDenied, self.b.approve, "account-A", refs.pop(),
+                          self.run_id, confirmed=True)
+        self.authorize(object())
+
+    def test_copied_state_requires_independent_continuity_and_current_scope(self):
+        copied = self.path.with_name("copy.sqlite3")
+        shutil.copyfile(self.path, copied)
+        self.path = copied
+        self.bindings = self.bindings.copy()
+        for installation, scope in (("other", "scope"), ("install-A", "other"),
+                                    (None, "scope"), ("install-A", None)):
+            with self.subTest(installation=installation, scope=scope):
+                self.installation, self.scope = installation, scope
+                self.restart()
+                self.assertRaises(AccessDenied, self.authorize, object())
 
     def test_once_rotation_expiry_revoke_and_retire(self):
         ref = self.authorize(self.socket)

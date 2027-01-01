@@ -1,6 +1,6 @@
 # ADR-012 — Launcher-approved recovery of one enrolled run
 
-Proposed, disabled. Extends [009](009-agent-run-lifecycle.md) under
+**Proposed only. Native enablement is a no-go.** Extends [009](009-agent-run-lifecycle.md) under
 [005](005-security-boundaries.md). Baseline 2eb2510 after #44.
 No change to [AVIP v1](../protocols/avip-durable-runs-v1.md) or claim of
 [M2 completion](../roadmap/milestones.md#m2-hermes-agent-integration-46-days).
@@ -27,14 +27,21 @@ cookie, browser storage or automatic fallback to another credential.
 1. **Prove the local account first.** In src/avi/local_gateway.py and new
    src/avi/local_recovery.py require an explicit disabled-by-default flag,
    one locked private state directory and one process. Use a private AF_UNIX
-   control socket (0600) inside it. Verify peer identity on both ends via
-   macOS getpeereid, require matching non-root real/effective UID, and resolve
-   that UID to a unique stable local account UUID via the OS account directory
+   control socket (0600) inside it. Each endpoint must check its own
+   real and effective UIDs are equal and non-root. Both endpoints compare
+   the peer effective UID from macOS getpeereid with that local UID. The
+   call reports peer effective credentials, never the peer real UID. Resolve
+   the matched UID to a unique stable local account UUID via the OS account directory
    at enrollment and approval. Reject ambiguous, network, changed or unavailable
    identities, UID reuse and unverifiable peers. Check private path components,
    ACLs, owner, socket and database files without following links or accepting
-   replacement races. Bind to a random installation UUID in that database.
-   Refuse moved/restored state without verified continuity. **Gate** on a
+   replacement races. Require independent evidence outside copyable state
+   tying this installation to this database instance and its continuity.
+   Compare enrollment with that evidence and the independently verified
+   current gateway backend scope at selection, approval and read.
+   A copied UUID, matching rows or a CLI label cannot prove continuity.
+   Deny missing or conflicting proof, including unverified copies and
+   restores. No native continuity verifier has been established. **Gate** on a
    reviewed native implementation and negative Mac tests. Python UID checks
    alone cannot enable this. Trust the single local account, launcher, gateway
    and browser origin. Malicious same-account code, root, compromised tabs,
@@ -68,12 +75,15 @@ cookie, browser storage or automatic fallback to another credential.
 4. **Consume once.** In local_recovery.py cap pending requests at 16, one per
    socket for 60 s, throttle attempts and bind to process epoch and purpose.
    Under one serialized transition recheck identity, consent, binding, live
-   socket and deadline, consume the reference, revoke prior recovery for
+   socket and deadline, consume the reference, rotate live access for
    that run and install one 120 s nonrenewable read capability on the original
    socket only. Use suspend-aware elapsed time and reject clock anomalies.
    Never return a token. A stolen reference cannot approve or redirect a read.
    A hijacked approved socket can read that run until revoked or expired.
-   Launcher revoke closes it and invalidates pending approvals. Retirement
+   Rotation preserves other pending requests, each requiring confirmation.
+   Explicit launcher revocation closes live access for the selected run
+   and clears **all** pending references because they have no run yet.
+   A fresh request and approval can restore access. Retirement
    durably disables the binding before acknowledgement and prevents reissue.
    Serialize both with approval and outbound authorization. On disconnect,
    crash or restart discard pending and live state, even after consumption
@@ -108,7 +118,10 @@ From repository root with Python 3.12 or later run
 
 The [executable model](examples/recovery_cases.py) uses real SQLite reserve,
 observation, restart by reopen, replay and prune. Identity, consent, sockets,
-time and the surviving binding map are simulated. It tests serialized policy,
+time and the surviving binding map are simulated. Installation continuity
+and current gateway scope are SIMULATED verified external inputs. The copy
+test duplicates SQLite and bindings and rejects mismatched or absent inputs.
+It cannot detect a copy presented with identical inputs. It tests serialized policy,
 not native authentication, concurrency, atomic enrollment or AVIP integration.
 
 Before enabling, add tests/test_local_recovery.py for real peer/account
