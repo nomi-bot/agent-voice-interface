@@ -331,8 +331,17 @@ As the owner, launch the paired tab on the gateway machine with
 `python -m avi.pairing ~/.avi-trusted`. The launcher writes a private digest
 and opens a one-use URL fragment that expires in 90 seconds. The browser
 removes the fragment, then exchanges the challenge for a grant scoped to
-that tab's task history. The grant stays in memory for up to 12 hours.
-A reload, new tab, expiry or gateway restart requires another launch.
+that pairing's task history. The grant stays in browser memory for up to
+12 hours. While the grant is valid, open **Agents** in the same tab and use
+**Find my runs** to check a task from a previous voice session.
+
+After a reload, a new tab, grant expiry, or a gateway restart, open the
+desktop launcher to pair for new tasks. Each new pairing creates a separate
+run owner. Its **Find my runs**, **Read result**, and **Replay updates**
+can only access that pairing's runs. A run ID alone grants no access.
+If the original tab is still paired, check the earlier task there before
+submitting it again. A denied lookup leaves the task's outcome unknown
+to this tab. Pairing and lookups never resubmit the task.
 
 **Trusted text** lets the voice model delegate arbitrary text without a prompt.
 Google receives audio and authorized task results. Anyone speaking near the
