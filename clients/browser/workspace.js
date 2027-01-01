@@ -353,7 +353,7 @@ function renderGateway() {
   byId("trusted-bar").hidden = !pairedGrant;
   updateText(byId("session-heading"), health?.provider || "Voice session");
   const pairingGuidance = pairMessage || (localTasks && health?.trusted_text && !pairedGrant)
-    ? `${pairMessage || "This tab is unpaired. Pairing does not carry over to a reload or new tab."} Open the desktop launcher to pair for new tasks. Each pairing has its own task history.`
+    ? `${pairMessage || "This tab is unpaired. Pairing does not carry over to a reload or new tab."} Open the desktop launcher for paired voice tasks. Each pairing has its own task history.`
     : "";
   let intro = "Connect to AVI using this browser’s microphone and speaker.";
   if (pairingGuidance) {
@@ -387,12 +387,13 @@ function renderGateway() {
   let taskHelp = configured ? "Open 127.0.0.1:8000 to use local task grants." :
     health ? "Start a gateway with a durable task runtime to recover runs." : "Connect to the local gateway to check task availability.";
   if (useLocalTasks) {
-    taskState = pairedGrant ? "Paired" : health.trusted_text ? "Pairing required" : "Grant required";
+    taskState = pairedGrant ? "Paired" : health.trusted_text ? "Unpaired" : "Grant required";
     taskHelp = pairedGrant ? "Find or read tasks from this pairing, including earlier voice sessions in this tab." :
       "Use a local grant to look up the runs it authorizes.";
   }
   if (pairingGuidance) {
     taskHelp = `${pairingGuidance} To check a task from an earlier pairing, use Agents in the original tab if it is still paired.`;
+    if (useLocalTasks) taskHelp += " Use a separate local grant to retrieve only the runs it authorizes.";
   }
   pill("agent-tasks-state", taskState, taskState === "Paired" ? "good" : "neutral");
   updateText(byId("agent-tasks-description"), taskHelp);

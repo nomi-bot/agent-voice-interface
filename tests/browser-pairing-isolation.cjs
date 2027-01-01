@@ -15,8 +15,10 @@ const origin = "http://127.0.0.1:8000";
 const avip = "ws://127.0.0.1:8000/ws/avip";
 const env = {PATH: process.env.PATH, PYTHONPATH: path.join(root, "src"), AVIP_MOCK_MEDIA: "1"};
 
-async function startGateway(directory, lifetime, cleanup) {
-  const gateway = spawn(python, ["tests/fixtures/browser-pairing-gateway.py", directory, String(lifetime)], {
+async function startGateway(directory, lifetime, cleanup, {manualOnly = false} = {}) {
+  const args = ["tests/fixtures/browser-pairing-gateway.py", directory, String(lifetime)];
+  if (manualOnly) args.push("--manual-only");
+  const gateway = spawn(python, args, {
     cwd: root, env, stdio: ["ignore", "ignore", "pipe"],
   });
   const exited = once(gateway, "exit");
@@ -72,21 +74,29 @@ async function agents(page) {
   await page.locator("#runs").waitFor();
 }
 
-async function assertPairingRequired(page, reason) {
+async function assertUnpaired(page, reason) {
   assert.equal(new URL(page.url()).hash, "#agents");
   const view = page.locator("#agents");
   await view.waitFor({state: "visible"});
   const guidance = view.locator("#agent-tasks-description").filter({hasText: reason});
   await guidance.waitFor({state: "visible"});
   const text = await guidance.innerText();
-  assert.match(text, /desktop launcher.*new tasks/i);
+  assert.match(text, /desktop launcher.*paired voice tasks/i);
   assert.match(text, /each pairing has its own task history/i);
+  assert.match(text, /separate local grant.*only the runs it authorizes/i);
   assert.match(text, /original tab if it is still paired/i);
   assert.doesNotMatch(text, /task (?:failed|was lost|was rerun)/i);
-  await view.locator("#agent-tasks-state").filter({hasText: "Pairing required"}).waitFor({state: "visible"});
+  await view.locator("#agent-tasks-state").filter({hasText: /^Unpaired$/}).waitFor({state: "visible"});
   assert.equal(await page.isVisible("#session-intro"), false);
   assert.equal(await view.locator("#grant-field").isVisible(), true);
   assert.equal(await view.locator("#run-output").isVisible(), false);
+}
+
+async function readWithLocalGrant(page, directory, runId) {
+  const grant = fs.readFileSync(path.join(directory, "client.grant"), "utf8").trim();
+  await page.fill("#run-id", runId);
+  await page.fill("#run-grant", grant);
+  await page.click("#run-result");
 }
 
 async function checkWorkspace(t, viewport) {
@@ -123,7 +133,22 @@ async function checkWorkspace(t, viewport) {
 
   const unpaired = await context.newPage();
   await unpaired.goto(origin + "/voice#agents");
-  await assertPairingRequired(unpaired, "This tab is unpaired.");
+  await assertUnpaired(unpaired, "This tab is unpaired.");
+  const localGrant = fs.readFileSync(path.join(directory, "client.grant"), "utf8").trim();
+  const localRun = await operate(unpaired, localGrant, {
+    type: "agent.run.submit", request_id: "fixture-local-read-only", kind: "read_only",
+    arguments: {query: "device.status"},
+  });
+  assert.equal(localRun.state, "completed");
+  await readWithLocalGrant(unpaired, directory, localRun.run_id);
+  await unpaired.locator("#run-output").filter({hasText: "Simulated device: battery 37%, disconnected."}).waitFor();
+  await unpaired.locator("#agent-tasks-state").filter({hasText: /^Unpaired$/}).waitFor();
+  assert.equal(await unpaired.isVisible("#grant-field"), true);
+  assert.equal(await unpaired.isVisible("#evidence-panel"), false);
+  assert.equal(await unpaired.inputValue("#run-grant"), "");
+  await readWithLocalGrant(unpaired, directory, run.run_id);
+  await unpaired.locator("#run-status").filter({hasText: "Access denied"}).waitFor();
+  assert.equal(await unpaired.isVisible("#run-output"), false);
   await a.locator("#agent-tasks-state").filter({hasText: /^Paired$/}).waitFor({state: "visible"});
   const b = await context.newPage();
   const tokenB = await pair(b, directory);
@@ -147,27 +172,39 @@ async function checkWorkspace(t, viewport) {
   let pairPosts = 0;
   a.on("request", request => { if (request.url() === origin + "/voice/pair") pairPosts++; });
   await a.reload();
-  await assertPairingRequired(a, "Pairing does not carry over to a reload or new tab.");
+  await assertUnpaired(a, "Pairing does not carry over to a reload or new tab.");
   assert.equal(pairPosts, 0);
   assert.deepEqual((await context.storageState()).origins, []);
   assert.deepEqual(await a.evaluate(() => Object.keys(sessionStorage)), []);
 
   await stop();
-  await startGateway(directory, 5, cleanup);
+  const stopAfterExpiry = await startGateway(directory, 5, cleanup);
   await b.click("#run-recent");
   await b.locator("#run-status").filter({hasText: "Access denied"}).waitFor();
-  await assertPairingRequired(b, "Pairing lost.");
+  await assertUnpaired(b, "Pairing lost.");
   const c = await context.newPage();
   const tokenC = await pair(c, directory);
   assert.deepEqual(await operate(c, tokenC, resultRequest), {error: "access_denied"});
   await agents(c);
   await c.fill("#run-id", run.run_id);
-  await assertPairingRequired(c, "Pairing expired.");
+  await assertUnpaired(c, "Pairing expired.");
   assert.equal(await c.inputValue("#run-id"), "");
   assert.equal(await c.isVisible("#evidence-panel"), false);
   assert.deepEqual(await operate(c, tokenC, resultRequest), {error: "invalid_run_authentication"});
 
-  assert.equal(fs.readFileSync(path.join(directory, "submissions"), "utf8"), run.run_id + "\n");
+  await stopAfterExpiry();
+  await startGateway(directory, 120, cleanup, {manualOnly: true});
+  const manualOnly = await context.newPage();
+  await manualOnly.goto(origin + "/voice#agents");
+  await manualOnly.locator("#agent-tasks-state").filter({hasText: /^Grant required$/}).waitFor();
+  const manualHelp = manualOnly.locator("#agent-tasks-description");
+  await manualHelp.filter({hasText: "Use a local grant to look up the runs it authorizes."}).waitFor();
+  await readWithLocalGrant(manualOnly, directory, localRun.run_id);
+  await manualOnly.locator("#run-output").filter({hasText: "Simulated device: battery 37%, disconnected."}).waitFor();
+  assert.equal(await manualOnly.isVisible("#evidence-panel"), false);
+
+  assert.equal(fs.readFileSync(path.join(directory, "submissions"), "utf8"),
+    `${run.run_id}\n${localRun.run_id}\n`);
   for (const denial of denials) {
     assert.match(denial, /original tab if it is still paired/i);
     assert.match(denial, /check the earlier task before submitting it again/i);

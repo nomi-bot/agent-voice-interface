@@ -36,7 +36,8 @@ async def lifespan(application):
         grant_seconds=lifetime,
     ) as runtime:
         application.state.durable_runtime = runtime
-        application.state.pairing = Pairing(directory, runtime.credentials, lifetime)
+        if "--manual-only" not in sys.argv:
+            application.state.pairing = Pairing(directory, runtime.credentials, lifetime)
         yield
 
 
