@@ -222,7 +222,7 @@ export function createRunPanel({socketUrl, onVoiceOptionChanged, paired = () => 
         clearAccess();
         if (usingPair && !client.runAuthenticated) {
           onPairLost?.();
-          message("Access denied. Open the desktop launcher to pair for new tasks. Each pairing has its own task history.", true);
+          message("Access denied. The gateway could not validate this tab’s pairing.", true);
         } else if (usingPair && (operation === "result" || operation === "attach")) {
           message("Access denied for this pairing. Check the run ID. If you started the task in a different pairing, use Agents in the original tab if it is still paired. Check the earlier task before submitting it again.", true);
         } else {

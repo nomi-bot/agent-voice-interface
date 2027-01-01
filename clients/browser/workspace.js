@@ -352,10 +352,12 @@ function renderGateway() {
   updateText(byId("paired-agent"), `${agent} paired`);
   byId("trusted-bar").hidden = !pairedGrant;
   updateText(byId("session-heading"), health?.provider || "Voice session");
-  const pairHelp = "Open the desktop launcher to pair for new tasks. Each pairing has its own task history.";
+  const pairingGuidance = pairMessage || (localTasks && health?.trusted_text && !pairedGrant)
+    ? `${pairMessage || "This tab is unpaired. Pairing does not carry over to a reload or new tab."} Open the desktop launcher to pair for new tasks. Each pairing has its own task history.`
+    : "";
   let intro = "Connect to AVI using this browser’s microphone and speaker.";
-  if (pairMessage || (localTasks && health?.trusted_text && !pairedGrant)) {
-    intro = `${pairMessage || "This tab is unpaired. Pairing does not carry over to a reload or new tab."} ${pairHelp}`;
+  if (pairingGuidance) {
+    intro = pairingGuidance;
     if (health?.provider) intro += " Google processes voice.";
   } else if (health?.provider && pairedGrant) {
     intro = "Google processes voice and delegated results. Your microphone starts when you connect.";
@@ -365,6 +367,7 @@ function renderGateway() {
   updateText(byId("session-intro"), intro);
   const mode = health?.voice;
   const configured = health?.agent === "durable";
+  const useLocalTasks = configured && localTasks;
   const path = voiceModes[mode]?.name ?? (healthChecked ? "Gateway unavailable" : "Checking voice path");
   byId("session-path").dataset.mode = mode ?? "";
   updateText(byId("session-path"), path);
@@ -380,22 +383,23 @@ function renderGateway() {
     mode === "live" ? "good" : mode === "not_configured" ? "warning" : "neutral");
   updateText(byId("agent-voice-description"), voiceModes[mode]?.description ??
     (healthChecked ? "Connect to the local gateway to see voice configuration." : "Checking the gateway’s voice configuration."));
-  pill("agent-tasks-state", configured && localTasks ? "Available" : health ? "Unavailable" : healthChecked ? "Offline" : "Checking",
-    configured && localTasks ? "good" : "neutral");
-  let taskHelp = "Recover authorized task runs, including tasks from a previous voice session.";
-  if (health?.trusted_text || pairedGrant) {
-    taskHelp = pairedGrant
-      ? "Find or read tasks from this pairing, including earlier voice sessions in this tab."
-      : "To check a task from an earlier pairing, use Agents in the original tab if it is still paired.";
+  let taskState = health ? "Unavailable" : healthChecked ? "Offline" : "Checking";
+  let taskHelp = configured ? "Open 127.0.0.1:8000 to use local task grants." :
+    health ? "Start a gateway with a durable task runtime to recover runs." : "Connect to the local gateway to check task availability.";
+  if (useLocalTasks) {
+    taskState = pairedGrant ? "Paired" : health.trusted_text ? "Pairing required" : "Grant required";
+    taskHelp = pairedGrant ? "Find or read tasks from this pairing, including earlier voice sessions in this tab." :
+      "Use a local grant to look up the runs it authorizes.";
   }
-  updateText(byId("agent-tasks-description"),
-    configured && localTasks ? taskHelp :
-      configured ? "Open 127.0.0.1:8000 to use local task grants." :
-        health ? "Start a gateway with a durable task runtime to recover runs." : "Connect to the local gateway to check task availability.");
+  if (pairingGuidance) {
+    taskHelp = `${pairingGuidance} To check a task from an earlier pairing, use Agents in the original tab if it is still paired.`;
+  }
+  pill("agent-tasks-state", taskState, taskState === "Paired" ? "good" : "neutral");
+  updateText(byId("agent-tasks-description"), taskHelp);
   updateText(byId("session-agent-summary"), mode === "live"
     ? (configured ? "Live voice and durable tasks" : "Configured voice provider")
     : configured ? "Durable task runs" : "Voice and task runtimes");
-  runs.configure(configured && localTasks, configured && localTasks && mode === "live");
+  runs.configure(useLocalTasks, useLocalTasks && mode === "live");
   renderSession();
 }
 

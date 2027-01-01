@@ -72,7 +72,24 @@ async function agents(page) {
   await page.locator("#runs").waitFor();
 }
 
-test("the local workspace keeps stored results within the original pairing", {timeout: 45000}, async t => {
+async function assertPairingRequired(page, reason) {
+  assert.equal(new URL(page.url()).hash, "#agents");
+  const view = page.locator("#agents");
+  await view.waitFor({state: "visible"});
+  const guidance = view.locator("#agent-tasks-description").filter({hasText: reason});
+  await guidance.waitFor({state: "visible"});
+  const text = await guidance.innerText();
+  assert.match(text, /desktop launcher.*new tasks/i);
+  assert.match(text, /each pairing has its own task history/i);
+  assert.match(text, /original tab if it is still paired/i);
+  assert.doesNotMatch(text, /task (?:failed|was lost|was rerun)/i);
+  await view.locator("#agent-tasks-state").filter({hasText: "Pairing required"}).waitFor({state: "visible"});
+  assert.equal(await page.isVisible("#session-intro"), false);
+  assert.equal(await view.locator("#grant-field").isVisible(), true);
+  assert.equal(await view.locator("#run-output").isVisible(), false);
+}
+
+async function checkWorkspace(t, viewport) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "avi-pairing-browser-"));
   const cleanup = [];
   t.after(async () => {
@@ -84,7 +101,7 @@ test("the local workspace keeps stored results within the original pairing", {ti
     "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
   ]});
   cleanup.push(() => browser.close());
-  const context = await browser.newContext({serviceWorkers: "block"});
+  const context = await browser.newContext({serviceWorkers: "block", viewport});
   context.setDefaultTimeout(10000);
   await context.route("**/*", route => new URL(route.request().url()).origin === origin
     ? route.continue() : route.abort());
@@ -105,10 +122,9 @@ test("the local workspace keeps stored results within the original pairing", {ti
   await a.locator("#run-output").filter({hasText: "Simulated device: battery 37%, disconnected."}).waitFor();
 
   const unpaired = await context.newPage();
-  await unpaired.goto(origin + "/voice");
-  await unpaired.locator("#gateway-state").filter({hasText: "Gateway online"}).waitFor();
-  const newTabIntro = await unpaired.innerText("#session-intro");
-  assert.equal(await unpaired.isVisible("#trusted-bar"), false);
+  await unpaired.goto(origin + "/voice#agents");
+  await assertPairingRequired(unpaired, "This tab is unpaired.");
+  await a.locator("#agent-tasks-state").filter({hasText: /^Paired$/}).waitFor({state: "visible"});
   const b = await context.newPage();
   const tokenB = await pair(b, directory);
   assert.notEqual(tokenA, tokenB);
@@ -120,7 +136,9 @@ test("the local workspace keeps stored results within the original pairing", {ti
   for (const button of ["#run-result", "#run-attach"]) {
     await b.fill("#run-id", run.run_id);
     await b.click(button);
-    denials.push(await b.locator("#run-status").filter({hasText: "Access denied"}).innerText());
+    const denial = b.locator("#run-status").filter({hasText: "Access denied"});
+    await denial.waitFor({state: "visible"});
+    denials.push(await denial.innerText());
     assert.equal(await b.isVisible("#run-output"), false);
     assert.equal(await b.locator("#grant-field").isHidden(), true);
   }
@@ -129,11 +147,8 @@ test("the local workspace keeps stored results within the original pairing", {ti
   let pairPosts = 0;
   a.on("request", request => { if (request.url() === origin + "/voice/pair") pairPosts++; });
   await a.reload();
-  await a.locator("#gateway-state").filter({hasText: "Gateway online"}).waitFor();
-  assert.equal(await a.isVisible("#trusted-bar"), false);
-  assert.equal(await a.isVisible("#run-output"), false);
+  await assertPairingRequired(a, "Pairing does not carry over to a reload or new tab.");
   assert.equal(pairPosts, 0);
-  const reloadIntro = await a.innerText("#session-intro");
   assert.deepEqual((await context.storageState()).origins, []);
   assert.deepEqual(await a.evaluate(() => Object.keys(sessionStorage)), []);
 
@@ -141,24 +156,25 @@ test("the local workspace keeps stored results within the original pairing", {ti
   await startGateway(directory, 5, cleanup);
   await b.click("#run-recent");
   await b.locator("#run-status").filter({hasText: "Access denied"}).waitFor();
-  assert.equal(await b.isVisible("#grant-field"), true);
-  const restartIntro = await b.innerText("#session-intro");
+  await assertPairingRequired(b, "Pairing lost.");
   const c = await context.newPage();
   const tokenC = await pair(c, directory);
   assert.deepEqual(await operate(c, tokenC, resultRequest), {error: "access_denied"});
-  await c.locator("#session-intro").filter({hasText: "Pairing expired"}).waitFor();
-  const expiryIntro = await c.innerText("#session-intro");
-  assert.equal(await c.isVisible("#trusted-bar"), false);
-  assert.equal(await c.innerText("#route-tasks"), "Off");
+  await agents(c);
+  await c.fill("#run-id", run.run_id);
+  await assertPairingRequired(c, "Pairing expired.");
+  assert.equal(await c.inputValue("#run-id"), "");
+  assert.equal(await c.isVisible("#evidence-panel"), false);
   assert.deepEqual(await operate(c, tokenC, resultRequest), {error: "invalid_run_authentication"});
 
   assert.equal(fs.readFileSync(path.join(directory, "submissions"), "utf8"), run.run_id + "\n");
-  for (const text of [newTabIntro, reloadIntro, restartIntro, expiryIntro]) {
-    assert.match(text, /desktop launcher.*new tasks/i);
-    assert.match(text, /each pairing has its own task history/i);
-  }
   for (const denial of denials) {
     assert.match(denial, /original tab if it is still paired/i);
     assert.match(denial, /check the earlier task before submitting it again/i);
   }
-});
+}
+
+for (const viewport of [{width: 390, height: 844}, {width: 1366, height: 768}]) {
+  test(`Agents pairing isolation at ${viewport.width}x${viewport.height}`, {timeout: 45000},
+    t => checkWorkspace(t, viewport));
+}
