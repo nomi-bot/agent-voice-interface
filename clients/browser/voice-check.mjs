@@ -576,6 +576,42 @@ await check("playback-buffer-drops-past-eight-frames", async () => {
   assert.equal(sent.length, 8);
 });
 
+await check("interrupt-silences-the-reply-before-provider-confirmation", async () => {
+  const ctx = boot();
+  const {client, voice, audio} = ctx;
+  const event = (type, fields) => client._push(JSON.stringify({protocol: "avip/1", type, ...fields}));
+  try {
+    await ctx.start;
+    client.responseCancel = true;
+    event("response.started", {response_id: 0});
+    pushDownlink(client);
+    pushDownlink(client);
+    await flush();
+    assert.equal(audio.played.length, 2);
+    voice.cancelResponse();
+    assert.equal(audio.stopped, 2);
+    assert.equal(audio.speaker.depthFrames(), 0);
+    assert.deepEqual(client.writes.map(JSON.parse), [
+      {protocol: "avip/1", type: "response.cancel", response_id: 0},
+    ]);
+    pushDownlink(client);
+    audio.samples(new Float32Array(320), 16000);
+    await flush();
+    assert.equal(audio.played.length, 2);
+    assert.equal(client.sequence, 1);
+    assert.equal(voice.playbackHalted, false);
+    event("response.ended", {response_id: 0});
+    event("response.interrupted", {generation: 0});
+    event("response.started", {response_id: 1});
+    pushDownlink(client);
+    await flush();
+    assert.equal(audio.played.length, 3);
+    assert.equal(voice.activeResponseId, 1);
+  } finally {
+    await voice.stop();
+  }
+});
+
 await check("interrupt-flushes-only-the-current-generation", async () => {
   const stopped = [];
   let now = 0;

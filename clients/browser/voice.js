@@ -407,6 +407,7 @@ export class BrowserVoice {
     this.playbackHalted = false;
     this.playbackGeneration = 0;
     this.activeResponseId = null;
+    this.waitingForNextResponse = false;
     this._closing = false;
     this._shutdownDone = false;
     this._reader = null;
@@ -715,7 +716,7 @@ export class BrowserVoice {
       this._touchStats();
       return;
     }
-    if (this.playbackHalted || !this.speaker) {
+    if (this.playbackHalted || this.waitingForNextResponse || !this.speaker) {
       this._touchStats();
       return;
     }
@@ -763,6 +764,7 @@ export class BrowserVoice {
         if (this.client.responseCancel && message?.protocol === "avip/1"
             && Number.isSafeInteger(message.response_id) && message.response_id >= 0) {
           if (message.type === "response.started") {
+            this.waitingForNextResponse = false;
             this.activeResponseId = message.response_id;
             this._touchStats();
             continue;
@@ -794,6 +796,10 @@ export class BrowserVoice {
   cancelResponse() {
     if (!this.running || this.activeResponseId === null) return;
     this.client.cancelResponse(this.activeResponseId);
+    // PCM has no response ID. Ignore in-flight frames until the next response.started.
+    this.waitingForNextResponse = true;
+    this.speaker?.stop();
+    this.onLevel?.("output", 0);
     this.activeResponseId = null;
     this._touchStats();
   }
