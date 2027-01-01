@@ -264,7 +264,9 @@ export class AvipBrowserClient {
       && message.protocol === PROTOCOL && message.request_id === this.requestId
       && message.capabilities?.audio_output === true && message.capabilities.response_cancel === true;
     if (this.responseCancel && (this.capabilities.ordered_response_audio !== true
-        || message.capabilities.ordered_response_audio !== true)) {
+        || message.capabilities.ordered_response_audio !== true
+        || this.capabilities.response_generation !== true
+        || message.capabilities.response_generation !== true)) {
       this.responseCancel = false;
       this.close();
       fail("ordered_response_audio_required");

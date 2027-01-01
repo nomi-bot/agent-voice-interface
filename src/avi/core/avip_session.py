@@ -177,7 +177,7 @@ class AvipSession:
         self.available = replace(
             available, durable_runs=durable_controls is not None, voice_path_report=True,
             playback_truncation_notice=provider is not None,
-            ordered_response_audio=True,
+            ordered_response_audio=True, response_generation=True,
             response_cancel=isinstance(provider, TargetedResponseCancellation)
             and provider.capabilities.response_cancellation,
             durable_run_discovery=durable_controls is not None,
@@ -469,7 +469,10 @@ class AvipSession:
                 await pacer.interrupt()
             self._response_generation = pacer.generation
             self._last_response_id = self._active_response_id = target
-            await self._send({"protocol": "avip/1", "type": "response.started", "response_id": target})
+            started = {"protocol": "avip/1", "type": "response.started", "response_id": target}
+            if self.negotiated.response_generation:
+                started["generation"] = self._response_generation
+            await self._send(started)
             return True
         if target != self._active_response_id:
             return event.kind == "turn_complete" and target > self._last_response_id

@@ -407,8 +407,6 @@ export class BrowserVoice {
     this.playbackHalted = false;
     this.playbackGeneration = 0;
     this.lastResponseId = -1;
-    this.responseGeneration = -1;
-    this.cancelSent = false;
     this.activeResponseId = null;
     this.waitingForNextResponse = false;
     this._closing = false;
@@ -768,23 +766,21 @@ export class BrowserVoice {
             && Number.isSafeInteger(message.response_id) && message.response_id >= 0) {
           if (message.type === "response.started") {
             if (message.response_id <= this.lastResponseId) continue;
-            // An interrupted reply may be superseded before its flush arrives.
-            // Normally completed replies can share a drained generation.
-            if (this.playbackGeneration === this.responseGeneration) {
-              this.speaker?.stop();
-              this.playbackGeneration += 1;
+            // Local suppression says nothing about which generation the
+            // gateway retired. Only a start or flush can advance it.
+            if (!Number.isSafeInteger(message.generation) || message.generation < this.playbackGeneration) {
+              await this._shutdown("disconnected", {message: "invalid_response_generation"});
+              return;
             }
-            this.responseGeneration = this.playbackGeneration;
+            if (message.generation > this.playbackGeneration) this.speaker?.stop();
+            this.playbackGeneration = message.generation;
             this.lastResponseId = message.response_id;
-            this.cancelSent = false;
             this.waitingForNextResponse = false;
             this.activeResponseId = message.response_id;
             this._touchStats();
             continue;
           }
           if (message.type === "response.ended" && message.response_id === this.lastResponseId) {
-            // A failed send can still be followed by an ordinary end.
-            if (!this.cancelSent) this.responseGeneration = -1;
             this.activeResponseId = null;
             this._touchStats();
             continue;
@@ -822,7 +818,6 @@ export class BrowserVoice {
     this.activeResponseId = null;
     this._touchStats();
     this.client.cancelResponse(target);
-    this.cancelSent = true;
   }
 
   setMicrophoneMuted(muted) {

@@ -57,10 +57,24 @@ still play. The message has no PCM and no provider fields.
 The optional boolean `ordered_response_audio` is echoed in `session.ready`
 only when requested and both `audio_output` and `response_cancel` are negotiated.
 The gateway applies the same ordering to older targeted clients without
-sending them the new flag. The current browser requests both extensions.
-If a gateway accepts targeted cancellation without confirming ordering,
-the browser closes before starting media or authenticating tasks. Sessions
-without targeted cancellation retain their existing audio path.
+sending them the new flag. The optional boolean `response_generation`
+requires ordered response audio. When negotiated, every `response.started`
+carries the gateway's current nonnegative integer `generation`. Older clients
+receive the original start envelope.
+
+The browser requests both flags. If targeted cancellation is accepted
+without either guarantee, the browser closes before streaming or task
+authentication. It has already acquired the microphone track and releases
+it on rejection. Sessions without targeted cancellation retain their
+existing audio path.
+
+Sending a cancel suppresses local playback immediately. It does not
+advance the gateway generation. If normal completion wins the race,
+the next response can still use generation 0. If cancellation wins,
+the next start identifies the advanced generation even if an earlier
+flush was delayed. Only a flush matching the current generation stops
+that generation. Without the generation on start, those cases can produce
+indistinguishable interruption messages.
 
 For targeted sessions, `response.started` identifies the next reply with a
 strictly increasing session-local integer `response_id`. An ordinary

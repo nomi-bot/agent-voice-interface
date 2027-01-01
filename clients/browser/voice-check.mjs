@@ -576,28 +576,32 @@ await check("playback-buffer-drops-past-eight-frames", async () => {
   assert.equal(sent.length, 8);
 });
 
-await check("refuse-legacy-targeted-playback-before-media", async () => {
-  const client = liveClient();
-  client.started = false;
-  Object.assign(client.capabilities, {response_cancel: true, ordered_response_audio: true});
-  const ctx = boot({client, connect: async lease => {
-    lease.adopt(client);
-    const ready = client.start();
-    client._push(JSON.stringify({protocol: "avip/1", type: "session.ready",
-      request_id: client.requestId, capabilities: readyCapabilities({response_cancel: true})}));
-    return {client, ready: await ready};
-  }});
-  await assert.rejects(ctx.start, /ordered_response_audio_required/);
-  assert.equal(client.state, "closed");
-  assert.equal(ctx.audio.speaker, null);
-  assert.equal(client.writes.length, 1);
-});
+for (const [version, extensions] of [["legacy", {}], ["ordering-only", {ordered_response_audio: true}]]) {
+  await check("refuse-" + version + "-targeted-playback-before-streaming", async () => {
+    const client = liveClient();
+    client.started = false;
+    Object.assign(client.capabilities, {response_cancel: true, ordered_response_audio: true, response_generation: true});
+    const ctx = boot({client, connect: async lease => {
+      lease.adopt(client);
+      const ready = client.start();
+      client._push(JSON.stringify({protocol: "avip/1", type: "session.ready",
+        request_id: client.requestId, capabilities: readyCapabilities({response_cancel: true, ...extensions})}));
+      return {client, ready: await ready};
+    }});
+    await assert.rejects(ctx.start, /ordered_response_audio_required/);
+    assert.equal(client.state, "closed");
+    assert.equal(ctx.audio.speaker, null);
+    assert.equal(ctx.media.created[0].stopped, true);
+    assert.equal(client.writes.length, 1);
+  });
+}
 
 async function cancellableVoice() {
   const client = liveClient();
   client.started = false;
   client.capabilities.response_cancel = true;
   client.capabilities.ordered_response_audio = true;
+  client.capabilities.response_generation = true;
   const event = (type, fields) => client._push(JSON.stringify({protocol: "avip/1", type, ...fields}));
   const ctx = boot({client, connect: async () => {
     const ready = client.start();
@@ -614,7 +618,7 @@ await check("interrupt-silences-the-reply-before-provider-confirmation", async (
   const ctx = await cancellableVoice();
   const {client, voice, audio, event} = ctx;
   try {
-    event("response.started", {response_id: 0});
+    event("response.started", {response_id: 0, generation: 0});
     pushDownlink(client);
     pushDownlink(client);
     await flush();
@@ -633,7 +637,7 @@ await check("interrupt-silences-the-reply-before-provider-confirmation", async (
     assert.equal(voice.playbackHalted, false);
     event("response.ended", {response_id: 0});
     event("response.interrupted", {generation: 0});
-    event("response.started", {response_id: 1});
+    event("response.started", {response_id: 1, generation: 1});
     pushDownlink(client);
     await flush();
     assert.equal(audio.played.length, 3);
@@ -647,10 +651,10 @@ await check("normal-response-end-does-not-advance-playback-generation", async ()
   const ctx = await cancellableVoice();
   const {client, voice, audio, event} = ctx;
   try {
-    event("response.started", {response_id: 1});
+    event("response.started", {response_id: 1, generation: 0});
     event("response.ended", {response_id: 1});
     pushDownlink(client); // The normal tail follows provider completion.
-    event("response.started", {response_id: 2});
+    event("response.started", {response_id: 2, generation: 0});
     pushDownlink(client);
     await flush();
     assert.equal(audio.played.length, 2);
@@ -668,7 +672,7 @@ for (const scenario of ["duplicate-start", "late-confirmation", "no-confirmation
   await check("interrupt-" + scenario, async () => {
     const ctx = await cancellableVoice();
     const {client, voice, audio, event} = ctx;
-    const start = response_id => event("response.started", {response_id});
+    const start = (response_id, generation = 0) => event("response.started", {response_id, generation});
     const interrupt = generation => event("response.interrupted", {generation});
     try {
       start(0);
@@ -691,7 +695,7 @@ for (const scenario of ["duplicate-start", "late-confirmation", "no-confirmation
       assert.equal(audio.played.length, 1);
       const failed = scenario === "send-error";
       if (failed || scenario === "split-confirmation") event("response.ended", {response_id: 0});
-      start(7);
+      start(7, failed ? 0 : 1);
       pushDownlink(client);
       await flush();
       if (!failed && scenario !== "no-confirmation") {
