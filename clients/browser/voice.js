@@ -406,6 +406,9 @@ export class BrowserVoice {
     this.microphoneMuted = false;
     this.playbackHalted = false;
     this.playbackGeneration = 0;
+    this.lastResponseId = -1;
+    this.responseGeneration = -1;
+    this.cancelSent = false;
     this.activeResponseId = null;
     this.waitingForNextResponse = false;
     this._closing = false;
@@ -764,12 +767,24 @@ export class BrowserVoice {
         if (this.client.responseCancel && message?.protocol === "avip/1"
             && Number.isSafeInteger(message.response_id) && message.response_id >= 0) {
           if (message.type === "response.started") {
+            if (message.response_id <= this.lastResponseId) continue;
+            // An interrupted reply may be superseded before its flush arrives.
+            // Normally completed replies can share a drained generation.
+            if (this.playbackGeneration === this.responseGeneration) {
+              this.speaker?.stop();
+              this.playbackGeneration += 1;
+            }
+            this.responseGeneration = this.playbackGeneration;
+            this.lastResponseId = message.response_id;
+            this.cancelSent = false;
             this.waitingForNextResponse = false;
             this.activeResponseId = message.response_id;
             this._touchStats();
             continue;
           }
-          if (message.type === "response.ended" && message.response_id === this.activeResponseId) {
+          if (message.type === "response.ended" && message.response_id === this.lastResponseId) {
+            // A failed send can still be followed by an ordinary end.
+            if (!this.cancelSent) this.responseGeneration = -1;
             this.activeResponseId = null;
             this._touchStats();
             continue;
@@ -781,6 +796,10 @@ export class BrowserVoice {
           );
           this.playbackGeneration = applied.generation;
           if (applied.flushed) {
+            if (this.client.responseCancel) {
+              this.activeResponseId = null;
+              this.waitingForNextResponse = true;
+            }
             this.onStatus("playback-interrupted", {generation: message.generation});
           }
           continue;
@@ -795,13 +814,15 @@ export class BrowserVoice {
 
   cancelResponse() {
     if (!this.running || this.activeResponseId === null) return;
-    this.client.cancelResponse(this.activeResponseId);
+    const target = this.activeResponseId;
     // PCM has no response ID. Ignore in-flight frames until the next response.started.
     this.waitingForNextResponse = true;
     this.speaker?.stop();
     this.onLevel?.("output", 0);
     this.activeResponseId = null;
     this._touchStats();
+    this.client.cancelResponse(target);
+    this.cancelSent = true;
   }
 
   setMicrophoneMuted(muted) {

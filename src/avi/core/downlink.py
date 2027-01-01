@@ -75,7 +75,7 @@ class DownlinkPacer:
         self._turn_truncated = accepted < len(payload)
         return self._turn_truncated
 
-    async def _interrupt(self) -> None:
+    async def interrupt(self) -> None:
         flushed = self.generation
         self.generation += 1
         self._pending.clear()
@@ -86,7 +86,7 @@ class DownlinkPacer:
 
     async def interrupt_if_buffered(self) -> None:
         if self.backlog_bytes() or self._deadline_us > self._now_us():
-            await self._interrupt()
+            await self.interrupt()
 
     async def _wait_room(self, generation: int, duration_us: int) -> int | None:
         while generation == self.generation:
@@ -131,7 +131,7 @@ class DownlinkPacer:
                     if self._report_truncation:
                         await self._send_json({"protocol": PROTOCOL, "type": "response.audio_truncated"})
             elif event.kind == "interrupted":
-                await self._interrupt()
+                await self.interrupt()
             else:
                 if event.kind == "turn_complete":
                     self._turn_truncated = False

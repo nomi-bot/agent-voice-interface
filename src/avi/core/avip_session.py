@@ -183,6 +183,9 @@ class AvipSession:
         )
         self.durable_controls = durable_controls
         self._control_queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=1)
+        self._response_lock = asyncio.Lock()
+        self._last_response_id = -1
+        self._response_generation = -1
         self._active_response_id: int | None = None
         self.provider = provider
         self.elicit = elicit
@@ -407,23 +410,64 @@ class AvipSession:
         if type(target) is not int or not 0 <= target < 2**53:
             await self._send(error_envelope(ProtocolError("invalid_message", "response_id")))
             return
-        if target == self._active_response_id and isinstance(self.provider, TargetedResponseCancellation):
+        async with self._response_lock:
+            if target != self._last_response_id or not isinstance(self.provider, TargetedResponseCancellation):
+                return
+            assert self._pacer is not None
+            if self._pacer.generation != self._response_generation:
+                return
+            # A cancel can cross a normal end. Retire playback immediately,
+            # but only forward a cancel for a still-active provider response.
+            active = self._active_response_id is not None
+            await self._end_response()
+            await self._pacer.interrupt()
+        if active:
             async with asyncio.timeout(self.limits.operation_timeout):
                 await self.provider.cancel_response_if_current(target)
 
+    async def _end_response(self) -> None:
+        ended, self._active_response_id = self._active_response_id, None
+        if ended is not None:
+            await self._send({"protocol": "avip/1", "type": "response.ended", "response_id": ended})
+
     async def _response_events(self, events: AsyncIterator[VoiceEvent]) -> AsyncIterator[VoiceEvent]:
         async for event in events:
-            if self.negotiated and self.negotiated.response_cancel:
-                if (
-                    event.kind == "audio" and type(event.response_id) is int
-                    and 0 <= event.response_id < 2**53 and event.response_id != self._active_response_id
-                ):
-                    self._active_response_id = event.response_id
-                    await self._send({"protocol": "avip/1", "type": "response.started", "response_id": event.response_id})
-                elif event.kind in {"turn_complete", "interrupted"} and self._active_response_id is not None:
-                    ended, self._active_response_id = self._active_response_id, None
-                    await self._send({"protocol": "avip/1", "type": "response.ended", "response_id": ended})
+            if self.negotiated and self.negotiated.response_cancel and event.kind in {
+                "audio", "turn_complete", "interrupted",
+            }:
+                async with self._response_lock:
+                    if not await self._accept_response_event(event):
+                        continue
             yield event
+
+    async def _accept_response_event(self, event: VoiceEvent) -> bool:
+        # Targeted providers assign increasing session-local IDs. Tool-only
+        # responses can skip IDs. PCM itself has no ID on the wire.
+        target = event.response_id
+        if type(target) is not int or not 0 <= target < 2**53:
+            raise ValueError("invalid provider response ID")
+        pacer = self._pacer
+        assert pacer is not None
+        if event.kind == "audio":
+            if target <= self._last_response_id:
+                return target == self._active_response_id
+            superseded = self._active_response_id is not None
+            await self._end_response()
+            # Retire outstanding playback exactly once, including any
+            # chunk sleeping in the pacer, before announcing untagged PCM.
+            if pacer.generation == self._response_generation:
+                if superseded:
+                    await pacer.interrupt()
+                else:
+                    await pacer.interrupt_if_buffered()
+            self._response_generation = pacer.generation
+            self._last_response_id = self._active_response_id = target
+            await self._send({"protocol": "avip/1", "type": "response.started", "response_id": target})
+            return True
+        if target != self._active_response_id:
+            return event.kind == "turn_complete" and target > self._last_response_id
+        await self._end_response()
+        return True
 
     async def _process_controls(self, controls: DurableControls) -> None:
         assert self.negotiated is not None
@@ -497,7 +541,9 @@ class AvipSession:
             logger.warning("voice provider rejected uplink")
             raise _SessionEnd(_PROVIDER_CLOSE_CODE, _PROVIDER_CLOSE_REASON) from None
         if interrupt_playback and self._pacer is not None:
-            await self._pacer.interrupt_if_buffered()
+            async with self._response_lock:
+                if not self.negotiated.response_cancel or self._pacer.generation == self._response_generation:
+                    await self._pacer.interrupt_if_buffered()
 
     async def _elicit(self) -> None:
         """One server-side text turn. Not an AVIP message and not logged."""

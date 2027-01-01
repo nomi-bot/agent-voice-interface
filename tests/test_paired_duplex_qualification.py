@@ -198,7 +198,6 @@ class PairedDuplexQualification(unittest.IsolatedAsyncioTestCase):
         self.hermes.completion = asyncio.Event()
         async with asyncio.timeout(8):
             async with self.socket() as (incoming, outgoing, live, _):
-                await self.interrupt(incoming, outgoing, live)
                 # Scripted pre-result marker represents an acknowledgment, not speech.
                 await live.push(_audio_message(_pcm(55, 480), turn_complete=True))
                 await self.downlink(outgoing, 55)
@@ -206,6 +205,8 @@ class PairedDuplexQualification(unittest.IsolatedAsyncioTestCase):
                 receipt = await live.responses.get()
                 run_id = receipt["response"]["output"]["run_id"]
                 self.assertEqual(len(self.hermes.posts), 1)
+                # Barge in while the accepted task is still running.
+                await self.interrupt(incoming, outgoing, live)
                 # Explicitly poll the fake executor before disconnecting.
                 await self.runtime.runs.recover(startup=False)
                 self.assertGreater(self.hermes.polls, 0)
