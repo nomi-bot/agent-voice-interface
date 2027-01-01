@@ -177,6 +177,7 @@ class AvipSession:
         self.available = replace(
             available, durable_runs=durable_controls is not None, voice_path_report=True,
             playback_truncation_notice=provider is not None,
+            ordered_response_audio=True,
             response_cancel=isinstance(provider, TargetedResponseCancellation)
             and provider.capabilities.response_cancellation,
             durable_run_discovery=durable_controls is not None,
@@ -435,6 +436,17 @@ class AvipSession:
             if self.negotiated and self.negotiated.response_cancel and event.kind in {
                 "audio", "turn_complete", "interrupted",
             }:
+                # Only this reader admits PCM. Leave the lock free for cancel
+                # and uplink barge-in while the independent sender drains.
+                if (event.kind == "audio" and type(event.response_id) is int
+                        and event.response_id > self._last_response_id
+                        and self._active_response_id is None):
+                    assert self._pacer is not None
+                    try:
+                        async with asyncio.timeout(self.limits.operation_timeout):
+                            await self._pacer.drain()
+                    except TimeoutError:
+                        raise _SessionEnd(1013, "Playback drain timeout") from None
                 async with self._response_lock:
                     if not await self._accept_response_event(event):
                         continue
@@ -453,13 +465,8 @@ class AvipSession:
                 return target == self._active_response_id
             superseded = self._active_response_id is not None
             await self._end_response()
-            # Retire outstanding playback exactly once, including any
-            # chunk sleeping in the pacer, before announcing untagged PCM.
-            if pacer.generation == self._response_generation:
-                if superseded:
-                    await pacer.interrupt()
-                else:
-                    await pacer.interrupt_if_buffered()
+            if superseded and pacer.generation == self._response_generation:
+                await pacer.interrupt()
             self._response_generation = pacer.generation
             self._last_response_id = self._active_response_id = target
             await self._send({"protocol": "avip/1", "type": "response.started", "response_id": target})

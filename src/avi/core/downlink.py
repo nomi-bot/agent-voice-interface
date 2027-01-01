@@ -44,6 +44,8 @@ class DownlinkPacer:
         self._sleeper = asyncio.sleep if sleeper is None else sleeper
         self._pending = bytearray()
         self._audio_ready = asyncio.Event()
+        self._drained = asyncio.Event()
+        self._drained.set()
         self._inflight_bytes = 0
         self._deadline_us = 0
         self._turn_truncated = False
@@ -70,10 +72,15 @@ class DownlinkPacer:
         if accepted:
             self._pending.extend(memoryview(payload)[:accepted])
             self.max_backlog_bytes = max(self.max_backlog_bytes, self.backlog_bytes())
+            self._drained.clear()
             self._audio_ready.set()
         # Keep a contiguous prefix. Admitting later chunks would splice speech.
         self._turn_truncated = accepted < len(payload)
         return self._turn_truncated
+
+    async def drain(self) -> None:
+        """Wait for accepted PCM to finish sending or its generation to be retired."""
+        await self._drained.wait()
 
     async def interrupt(self) -> None:
         flushed = self.generation
@@ -82,6 +89,7 @@ class DownlinkPacer:
         self._audio_ready.clear()
         self._deadline_us = 0
         self._turn_truncated = False
+        self._drained.set()
         await self._send_json(response_interrupted(flushed))
 
     async def interrupt_if_buffered(self) -> None:
@@ -118,6 +126,8 @@ class DownlinkPacer:
                         self._deadline_us = max(deadline, self._now_us()) + duration_us
             finally:
                 self._inflight_bytes = 0
+            if not self._pending:
+                self._drained.set()
 
     async def _read_events(
         self,

@@ -576,10 +576,28 @@ await check("playback-buffer-drops-past-eight-frames", async () => {
   assert.equal(sent.length, 8);
 });
 
+await check("refuse-legacy-targeted-playback-before-media", async () => {
+  const client = liveClient();
+  client.started = false;
+  Object.assign(client.capabilities, {response_cancel: true, ordered_response_audio: true});
+  const ctx = boot({client, connect: async lease => {
+    lease.adopt(client);
+    const ready = client.start();
+    client._push(JSON.stringify({protocol: "avip/1", type: "session.ready",
+      request_id: client.requestId, capabilities: readyCapabilities({response_cancel: true})}));
+    return {client, ready: await ready};
+  }});
+  await assert.rejects(ctx.start, /ordered_response_audio_required/);
+  assert.equal(client.state, "closed");
+  assert.equal(ctx.audio.speaker, null);
+  assert.equal(client.writes.length, 1);
+});
+
 async function cancellableVoice() {
   const client = liveClient();
   client.started = false;
   client.capabilities.response_cancel = true;
+  client.capabilities.ordered_response_audio = true;
   const event = (type, fields) => client._push(JSON.stringify({protocol: "avip/1", type, ...fields}));
   const ctx = boot({client, connect: async () => {
     const ready = client.start();
@@ -631,13 +649,15 @@ await check("normal-response-end-does-not-advance-playback-generation", async ()
   try {
     event("response.started", {response_id: 1});
     event("response.ended", {response_id: 1});
+    pushDownlink(client); // The normal tail follows provider completion.
     event("response.started", {response_id: 2});
     pushDownlink(client);
     await flush();
-    assert.equal(audio.played.length, 1);
+    assert.equal(audio.played.length, 2);
+    assert.equal(audio.stopped, 0);
     event("response.interrupted", {generation: 0});
     await flush();
-    assert.equal(audio.stopped, 1);
+    assert.equal(audio.stopped, 2);
     assert.equal(voice.activeResponseId, null);
   } finally {
     await voice.stop();
