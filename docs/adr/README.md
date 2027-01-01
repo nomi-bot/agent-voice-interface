@@ -40,3 +40,7 @@ context, alternatives, consequences and review trigger. When evidence requires a
 change, add a new ADR and cross-link both records with an explicit supersession
 status; retain the historical record. Validate provisional details against the
 [canonical milestone gates](../roadmap/milestones.md) before claiming delivery.
+
+[012: Local run recovery](012-local-run-recovery.md) proposes opt-in,
+single-run launcher approval. Native enablement is blocked pending verified
+local identity, independent state continuity and current backend scope.
