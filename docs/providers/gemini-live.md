@@ -144,12 +144,22 @@ does not store arguments, audio, the key, or a resumption handle.
 
 `run_duplex_roundtrip` sends 100 ms of 16 kHz silence, then one text turn that
 asks for a spoken word, and records downlink byte count and milliseconds from
-the text send to the first 16 kHz audio event. After that first audio event it
-sends `CANCEL_SIGNAL` and waits for `turn_complete`. `cancel_accepted` records
-whether that call returned. The text turn is there because this repository has
-no speech fixture. Silence is not a conversational prompt. The cancel call is
-how a credentialed run checks the interrupt against the live API. This
-workspace has no key, so that run is left for a machine that does.
+the text send to the first nonempty 16 kHz audio event. A pass requires
+these observations in order, before the first turn boundary:
+
+1. Downlink audio triggers one cancel attempt (`cancel_attempted`).
+2. The adapter emits its local `interrupted` event with source `cancel` and
+   the exact `CANCEL_SIGNAL` after the SDK send returns (`cancel_sent`).
+3. A decoded `interrupted` event with source `server` follows that marker
+   (`server_interruption_after_send`). `saw_server_interruption` also counts
+   earlier server events, which cannot satisfy this step.
+4. The provider emits `turn_complete` (`saw_turn_complete`).
+
+A no-op cancel or ordinary completion without a server interruption fails.
+A missing send marker means the send is unverified. Event order cannot
+establish causality, even on a pass. The server event has no correlated
+acknowledgement, so `cancel_accepted` remains `None`. Silence and a text
+prompt do not demonstrate spoken barge-in or audible playback cutoff.
 
 Neither function runs unless `GEMINI_API_KEY` is set. A key without
 `GEMINI_LIVE_MODEL` fails closed. `GOOGLE_API_KEY` does not authorize a call.
