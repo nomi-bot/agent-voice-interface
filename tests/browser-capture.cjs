@@ -40,6 +40,8 @@ async function run() {
         }
       };
     });
+    const duplex = process.argv[3] === "duplex";
+    if (duplex) await require("./browser-duplex.cjs").install(page);
     await page.goto(origin + "/voice");
     await page.waitForSelector("#start:enabled");
     await page.evaluate(token => {
@@ -48,6 +50,7 @@ async function run() {
     }, fs.readFileSync(path.join(path.dirname(file), "client.grant"), "utf8").trim());
     await page.click("#start");
     await page.waitForFunction(() => window.blocks > 5);
+    if (duplex) await require("./browser-duplex.cjs").observe(page);
     for await (const chunk of process.stdin) break;
     await page.click("#end");
     assert.deepEqual(errors, []);

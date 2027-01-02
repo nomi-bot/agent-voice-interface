@@ -61,3 +61,37 @@ Live English comprehension, real Hermes execution, full duplex, interruption
 and physical microphone and speaker acceptance remain separate. Arrival
 timing measures neither playout nor audibility. An interruption test needs
 evidence of active playback overlap, which a fixed sleep cannot establish.
+
+## Muted duplex render check
+
+From the same environment with the Gemini Python dependencies already installed,
+run `PYTHONPATH=src python tests/browser_duplex.py` outside the restricted
+sandbox. This separate scenario needs no speech voice. It shares the launcher,
+loopback gateway, temporary grant and fake Hermes transport above. It uses
+the paired test's local LiveSession connector with AVI's provider adapter.
+No tools are requested and Hermes submissions must stay at zero.
+
+In the disposable page only, the driver fetches the shipped worklet module
+and loads it with an appended observer via a temporary blob URL. The observer
+copies both inputs before calling the original process method unchanged.
+Input 1 receives the same post-gain signal connected to the destination.
+This measures rendered WebAudio samples before Chrome's mute, including
+silence. It cannot verify hardware output, audibility, acoustic echo handling,
+speech understanding or a model's decision to interrupt.
+
+- A generated 500 Hz WAV goes through getUserMedia and AVIP. After detecting
+  it at fake Live ingress, send 1.2 s of 1 kHz output. Require three consecutive
+  20 ms render windows with both markers (phase-independent amplitudes above
+  0.005 and 0.06). Discard pending uplink and require another ingress match
+  before scripting server interruption. Require overlap within 40 ms before
+  the single generation-zero interruption on the browser audio clock.
+- Check quiet windows ending 60–520 ms after interruption (peak below 0.001).
+  Inject delayed old audio after initial silence and again on the same turn's
+  turn_complete. Require two suppressed chunks. The provider boundary here
+  is ordered turn_complete, with no invented provider turn identifier.
+- In a fresh profile per case, require at least eight windows above 0.06
+  of the specified next marker and none of the competing marker. First
+  challenge the detector with 3 kHz instead of 2 kHz, then require 2 kHz.
+  Missing output times out. Check 1 kHz amplitude stays below 0.01 from
+  the quiet check through 900 ms after new output begins, including a final
+  200 ms of silence. This is a bounded observation.
