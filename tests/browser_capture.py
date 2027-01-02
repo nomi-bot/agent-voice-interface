@@ -37,8 +37,13 @@ def read_speech(source):
     with wave.open(str(source)) as wav:
         if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (16000, 1, 2):
             raise ValueError("expected mono PCM16 at 16 kHz")
-        speech = wav.readframes(wav.getnframes())
-    if not 16000 < len(speech) < 160000 or max(envelope(speech)) < 100:
+        frames = wav.getnframes()
+        if not 8000 < frames < 80000:
+            raise ValueError("unexpected speech duration")
+        speech = wav.readframes(frames)
+        if len(speech) != frames * 2:
+            raise ValueError("truncated speech data")
+    if max(envelope(speech)) < 100:
         raise ValueError("missing or silent English speech")
     return bytes(32000) + speech + bytes(16000)
 
@@ -59,19 +64,63 @@ def match(reference, received):
                for lag in range(-25, 26))
 
 
+def matched_tone(reference):
+    # 1 kHz square wave with the source RMS in each complete 20 ms block.
+    samples = array("h")
+    for level in envelope(reference):
+        amplitude = min(32767, round(level))
+        samples.extend(([amplitude] * 8 + [-amplitude] * 8) * 20)
+    return samples.tobytes().ljust(len(reference), b"\0")
+
+
+def shape(samples):
+    # Short-time autocorrelation captures spectral shape without phase alignment.
+    values = [math.sumprod(samples[:-k], samples[k:]) for k in range(1, 49)]
+    norm = math.hypot(*values) or 1
+    return [v / norm for v in values]
+
+
+def similarity(reference, received, lag):
+    source, capture = array("h", reference), array("h", received)
+    levels = envelope(reference)
+    threshold = max(levels) * .05
+    scores = []
+    for i, level in enumerate(levels):
+        if level <= threshold:
+            continue
+        a, b = i * 320, (i + lag) * 320
+        if b < 0 or b + 320 > len(capture):
+            scores.append(0)
+        else:
+            scores.append(math.sumprod(shape(source[a:a+320]), shape(capture[b:b+320])))
+    return sum(scores) / len(scores) if scores else 0
+
+
+def timing_spread(arrivals, chunks):
+    # A constant startup delay cancels. A stall followed by catch-up does not.
+    errors = []
+    total = 0
+    for stamp, chunk in zip(arrivals, chunks, strict=True):
+        total += len(chunk)
+        errors.append(stamp - arrivals[0] - total / 32000)
+    return max(errors) - min(errors)
+
+
 class Capture(DelegatingProvider):
+    def __init__(self):
+        super().__init__()
+        self.arrivals = []
+
     async def send_audio(self, pcm):
-        if not self.audio:
-            self.first = time.monotonic()
+        self.arrivals.append(time.monotonic())
         await super().send_audio(pcm)
-        self.last = time.monotonic()
 
 
-async def check(directory, reference, silent):
+async def check(directory, reference, case, payload):
     file = directory / "fixture.wav"
     with wave.open(str(file), "wb") as wav:
         wav.setparams((1, 2, 16000, 0, "NONE", ""))
-        wav.writeframes(bytes(len(reference)) if silent else reference)
+        wav.writeframes(payload)
     transport = FakeHermesTransport()
     backend = HermesDurableBackend(HermesAgentAdapter(transport))
     provider = Capture()
@@ -108,17 +157,25 @@ async def check(directory, reference, silent):
                 if driver.returncode is not None:
                     raise RuntimeError("browser exited before capture")
                 await asyncio.sleep(.02)
-            received = envelope(b"".join(provider.audio))
+            pcm = b"".join(provider.audio)
+            received = envelope(pcm)
             score, lag = match(envelope(reference), received)
-            elapsed = provider.last - provider.first
-            print(f"{silent=} {elapsed=:.2f}s {score=:.3f} offset={20*lag}ms", flush=True)
+            waveform = similarity(reference, pcm, lag)
+            spread = timing_spread(provider.arrivals, provider.audio)
+            elapsed = provider.arrivals[-1] - provider.arrivals[0]
+            print(f"{case} {elapsed=:.2f}s {score=:.3f} offset={20*lag}ms "
+                  f"{waveform=:.3f} spread={spread*1000:.1f}ms", flush=True)
             assert abs(elapsed - len(reference)/32000) < .5
-            matched = score >= .85 and abs(lag) <= 15
+            assert spread < .200
+            contour = score >= .85 and abs(lag) <= 15
+            matched = contour and waveform >= .70
             if matched:
                 result = await provider.invoke("capture", DELEGATE_TOOL, {"query": QUERY})
                 assert result["output"]["run_id"]
-            if silent:
+            if case == "silence":
                 assert max(received) < 10 and score < .85
+            elif case == "tone":
+                assert contour and not matched
             else:
                 assert matched
         finally:
@@ -137,18 +194,19 @@ async def check(directory, reference, silent):
                 server.should_exit = True
                 await task
     print(f"fake Hermes submissions={len(transport.submissions)}", flush=True)
-    assert len(transport.submissions) == int(not silent)
-    if not silent:
+    assert len(transport.submissions) == int(case == "english")
+    if case == "english":
         assert transport.submissions[0][0].arguments == {"query": QUERY}
 
 
 async def main():
     with tempfile.TemporaryDirectory() as tmp:
         reference = fixture(Path(tmp))
-        for silent in (True, False):
+        for case, payload in (("silence", bytes(len(reference))),
+                              ("tone", matched_tone(reference)), ("english", reference)):
             with tempfile.TemporaryDirectory() as state:
                 async with asyncio.timeout(25):
-                    await check(Path(state), reference, silent)
+                    await check(Path(state), reference, case, payload)
 
 
 if __name__ == "__main__":

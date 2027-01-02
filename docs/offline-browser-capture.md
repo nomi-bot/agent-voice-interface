@@ -15,7 +15,8 @@ PYTHONPATH=src python tests/browser_capture.py
 
 Use the Python entry point only. It writes “Please check the device status.”
 with macOS say directly to a temporary WAV. Missing, malformed or silent
-source audio fails before launch. There is no microphone or cloud fallback.
+source audio fails before launch. The reader requires exactly two bytes
+per declared mono frame, including the final partial 20 ms block. There is no microphone or cloud fallback.
 Each case uses a fresh Playwright headless Chrome profile, --mute-audio,
 --use-fake-device-for-media-stream and
 --use-file-for-fake-audio-capture=/absolute/path/fixture.wav%noloop.
@@ -36,9 +37,20 @@ profile, speaker test or provider downlink is involved.
   PCM units) and zero submissions. English must match the source including
   one second of leading silence and half a second of trailing silence.
   The best cosine similarity of 20 ms RMS contours over ±500 ms must reach
-  0.85 within ±300 ms. First-to-last provider arrival time must be within
-  500 ms of file duration. This coarse fingerprint tolerates gain changes
-  and small startup shifts. It cannot identify words.
+  0.85 within ±300 ms. At that offset, compare each source block above 5%
+  of peak RMS using its autocorrelation at sample lags 1 through 48. The
+  mean cosine similarity must reach 0.70. This compares short-term spectral
+  shape while tolerating gain differences and small phase shifts. It cannot
+  identify words or guarantee sample identity.
+- A separate Chrome run plays a 1 kHz square wave through the fake input
+  with the English RMS in each block. It must pass the contour gate, fail
+  the waveform gate and produce zero submissions. All cases use the same
+  dispatch decision before checking the expected outcome.
+- First-to-last provider arrival time must be within 500 ms of file duration.
+  At every frame subtract cumulative PCM duration from elapsed monotonic
+  time. The range of these differences must stay below 200 ms. This allows
+  ordinary scheduling jitter and catches long stalls even after catch-up.
+  It measures pacing at the fake provider, excluding startup latency.
 - A match triggers one scripted tool call with the known query. A temporary
   grant, durable run service and Hermes adapter must produce exactly one
   matching FakeHermesTransport submission. Fixture-only mount settings select
