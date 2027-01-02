@@ -116,14 +116,14 @@ class Capture(DelegatingProvider):
         await super().send_audio(pcm)
 
 
-async def check(directory, reference, case, payload):
+@asynccontextmanager
+async def browser(directory, payload, provider, *args):
     file = directory / "fixture.wav"
     with wave.open(str(file), "wb") as wav:
         wav.setparams((1, 2, 16000, 0, "NONE", ""))
         wav.writeframes(payload)
     transport = FakeHermesTransport()
     backend = HermesDurableBackend(HermesAgentAdapter(transport))
-    provider = Capture()
     default = app.router.lifespan_context
 
     @asynccontextmanager
@@ -152,32 +152,9 @@ async def check(directory, reference, case, payload):
                     raise RuntimeError("gateway did not start")
                 await asyncio.sleep(.02)
             driver = await asyncio.create_subprocess_exec(
-                "node", DRIVER, file, stdin=asyncio.subprocess.PIPE)
-            while sum(map(len, provider.audio)) < len(reference):
-                if driver.returncode is not None:
-                    raise RuntimeError("browser exited before capture")
-                await asyncio.sleep(.02)
-            pcm = b"".join(provider.audio)
-            received = envelope(pcm)
-            score, lag = match(envelope(reference), received)
-            waveform = similarity(reference, pcm, lag)
-            spread = timing_spread(provider.arrivals, provider.audio)
-            elapsed = provider.arrivals[-1] - provider.arrivals[0]
-            print(f"{case} {elapsed=:.2f}s {score=:.3f} offset={20*lag}ms "
-                  f"{waveform=:.3f} spread={spread*1000:.1f}ms", flush=True)
-            assert abs(elapsed - len(reference)/32000) < .5
-            assert spread < .200
-            contour = score >= .85 and abs(lag) <= 15
-            matched = contour and waveform >= .70
-            if matched:
-                result = await provider.invoke("capture", DELEGATE_TOOL, {"query": QUERY})
-                assert result["output"]["run_id"]
-            if case == "silence":
-                assert max(received) < 10 and score < .85
-            elif case == "tone":
-                assert contour and not matched
-            else:
-                assert matched
+                "node", DRIVER, file, *args, stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE if args else None)
+            yield driver, transport
         finally:
             try:
                 if driver:
@@ -193,6 +170,36 @@ async def check(directory, reference, case, payload):
             finally:
                 server.should_exit = True
                 await task
+
+
+async def check(directory, reference, case, payload):
+    provider = Capture()
+    async with browser(directory, payload, provider) as (driver, transport):
+        while sum(map(len, provider.audio)) < len(reference):
+            if driver.returncode is not None:
+                raise RuntimeError("browser exited before capture")
+            await asyncio.sleep(.02)
+        pcm = b"".join(provider.audio)
+        received = envelope(pcm)
+        score, lag = match(envelope(reference), received)
+        waveform = similarity(reference, pcm, lag)
+        spread = timing_spread(provider.arrivals, provider.audio)
+        elapsed = provider.arrivals[-1] - provider.arrivals[0]
+        print(f"{case} {elapsed=:.2f}s {score=:.3f} offset={20*lag}ms "
+              f"{waveform=:.3f} spread={spread*1000:.1f}ms", flush=True)
+        assert abs(elapsed - len(reference)/32000) < .5
+        assert spread < .200
+        contour = score >= .85 and abs(lag) <= 15
+        matched = contour and waveform >= .70
+        if matched:
+            result = await provider.invoke("capture", DELEGATE_TOOL, {"query": QUERY})
+            assert result["output"]["run_id"]
+        if case == "silence":
+            assert max(received) < 10 and score < .85
+        elif case == "tone":
+            assert contour and not matched
+        else:
+            assert matched
     print(f"fake Hermes submissions={len(transport.submissions)}", flush=True)
     assert len(transport.submissions) == int(case == "english")
     if case == "english":
@@ -209,10 +216,14 @@ async def main():
                     await check(Path(state), reference, case, payload)
 
 
-if __name__ == "__main__":
+def run(scenario):
     if not __debug__:
         raise RuntimeError("assertions required")
     with patch.dict(os.environ, {k: os.environ[k] for k in ("HOME", "PATH", "TMPDIR", "NODE_PATH")
                                  if k in os.environ}, clear=True):
         os.environ.update(GEMINI_API_KEY="fixture", GEMINI_LIVE_MODEL="fixture")
-        asyncio.run(main())
+        asyncio.run(scenario())
+
+
+if __name__ == "__main__":
+    run(main)

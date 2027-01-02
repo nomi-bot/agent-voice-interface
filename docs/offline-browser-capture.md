@@ -61,3 +61,58 @@ Live English comprehension, real Hermes execution, full duplex, interruption
 and physical microphone and speaker acceptance remain separate. Arrival
 timing measures neither playout nor audibility. An interruption test needs
 evidence of active playback overlap, which a fixed sleep cannot establish.
+
+## Muted duplex render check
+
+From the same environment with the Gemini Python dependencies already installed,
+run `PYTHONPATH=src python tests/browser_duplex.py` outside the restricted
+sandbox. This separate scenario needs no speech voice. It shares the launcher,
+loopback gateway, temporary grant and fake Hermes transport above. It uses
+the paired test's local LiveSession connector with AVI's provider adapter.
+No tools are requested and Hermes submissions must stay at zero.
+
+In the disposable page only, the driver fetches the shipped worklet module
+and loads it with an appended observer via a temporary blob URL. The observer
+copies both inputs before calling the original process method unchanged.
+Input 1 receives the same post-gain signal connected to the destination.
+This measures rendered WebAudio samples before Chrome's mute, including
+silence. It cannot verify hardware output, audibility, acoustic echo handling,
+speech understanding or a model's decision to interrupt.
+
+- A generated 500 Hz WAV goes through getUserMedia and AVIP. After detecting
+  it at fake Live ingress, send 1.2 s of 1 kHz output. Require three consecutive
+  20 ms render windows with both markers (phase-independent amplitudes above
+  0.005 and 0.06). Discard pending uplink and require another ingress match
+  before scripting server interruption. Require overlap within 40 ms before
+  the single generation-zero interruption on the browser audio clock.
+- Check quiet windows ending 60–520 ms after interruption (peak below 0.001).
+  Inject delayed old audio after initial silence and again on the same turn's
+  turn_complete. Require two suppressed chunks. The provider boundary here
+  is ordered turn_complete, with no invented provider turn identifier.
+- In a fresh profile per case, require at least eight windows above 0.06
+  of the specified next marker and none of the competing marker. First
+  challenge the detector with 3 kHz instead of 2 kHz, then require 2 kHz.
+  Missing output times out. Check 1 kHz amplitude stays below 0.01 from
+  the quiet check through 900 ms after new output begins, including a final
+  200 ms of silence. This is a bounded observation.
+
+### Overlap and cutoff controls
+
+Each qualifying window also needs at least 50% of sample pairs above both
+absolute thresholds (0.005 input and 0.01 output), including the recent
+window before interruption. The disjoint control masks opposite 10 ms halves
+of the two **observer copies** from Chrome. Both frequency checks must still
+pass in three consecutive windows with zero joint activity. The graph and
+uplink stay unchanged. This case raises a deliberate Python exception while
+streaming and checks driver exit, fake session closure and fixture removal.
+The next case must bind the same port.
+
+To exclude natural exhaustion, the observer also records successful immediate
+source stops within 40 ms of the interruption. Require at least 60 ms of
+actual 1 kHz buffer content (amplitude above 0.1) scheduled to start at least
+40 ms after the cut and canceled before starting. This corroborates the
+rendered transition to silence. Scheduling alone cannot pass. A 65 ms opening
+tone must fail with zero such canceled audio. A separate late interruption
+waits for over 40 overlapping windows and six quiet windows and must fail
+the recent-overlap check. A stale-marker control deliberately inserts 1 kHz
+after the turn boundary before 2 kHz and must detect its return.
