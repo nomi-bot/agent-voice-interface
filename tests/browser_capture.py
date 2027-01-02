@@ -118,12 +118,13 @@ class Capture(DelegatingProvider):
 
 
 @asynccontextmanager
-async def browser(directory, payload, provider, *args):
+async def browser(directory, payload, provider, *args, transport=None):
     file = directory / "fixture.wav"
     with wave.open(str(file), "wb") as wav:
         wav.setparams((1, 2, 16000, 0, "NONE", ""))
         wav.writeframes(payload)
-    transport = FakeHermesTransport()
+    if transport is None:
+        transport = FakeHermesTransport()
     backend = HermesDurableBackend(HermesAgentAdapter(transport))
     default = app.router.lifespan_context
 

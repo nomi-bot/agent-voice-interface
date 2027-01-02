@@ -25,9 +25,10 @@ module.exports = async (page, origin, voice) => {
   await pair(page);
   await page.click("#start");
   await page.waitForFunction(() => window.blocks > 5);
-  const id = (await lines.next()).value;
+  const ids = [(await lines.next()).value, (await lines.next()).value];
+  assert.notEqual(...ids);
   const output = page.locator("#run-output");
-  async function read() {
+  async function read(id, expired = false) {
     const count = await page.evaluate(() => window.results.length);
     await page.click("#run-result");
     await page.locator("#run-result:enabled").waitFor();
@@ -39,22 +40,35 @@ module.exports = async (page, origin, voice) => {
     assert.equal(status.dispatch, "accepted");
     const done = status.state === "completed";
     assert.equal(status.state, done ? "completed" : "running");
-    assert.equal(result, done ? "Amber" : null);
-    if (done) assert.equal(retained, true);
-    assert.equal(await output.locator("h3").innerText(), done ? "Completed" : "Accepted");
-    assert.equal(await output.locator("p").innerText(),
-      done ? "Amber" : "Running. Read the result again later.");
+    const matching = id === ids[0] && !expired;
+    assert.equal(result, done && matching ? "Amber" : null);
+    if (done) assert.equal(retained, !expired);
+    const [title, detail] = !done ? ["Accepted", "Running. Read the result again later."]
+      : expired ? ["Ended · Result unavailable", "There is no retained result for this run."]
+      : matching ? ["Completed", "Amber"]
+      : ["Ended · No result", "This run ended without a result."];
+    await output.locator("h3").waitFor();
+    assert.equal(await output.locator("h3").innerText(), title);
+    assert.equal(await output.locator("p").innerText(), detail);
+    if (done) console.error(id, status.state, retained, result, title);
     return done;
   }
 
-  async function pending() {
+  async function recent(state) {
     await page.click("#run-recent");
+    await page.locator("#run-recent:enabled").waitFor();
     await page.locator("#run-list").waitFor();
-    assert.deepEqual(await page.locator("#run-list option").allTextContents(),
-      ["Choose a run", "Running · " + id]);
-    await page.selectOption("#run-list", id);
-    assert.equal(await read(), false);
-    await page.locator("#run-status").filter({hasText: "Run status loaded."}).waitFor();
+    assert.deepEqual((await page.locator("#run-list option").allTextContents()).sort(),
+      ["Choose a run", ...ids.map(id => state + " · " + id)].sort());
+  }
+
+  async function pending() {
+    await recent("Running");
+    for (const id of ids) {
+      await page.selectOption("#run-list", id);
+      assert.equal(await read(id), false);
+      await page.locator("#run-status").filter({hasText: "Run status loaded."}).waitFor();
+    }
   }
   await agents(page);
   await pending();
@@ -65,17 +79,17 @@ module.exports = async (page, origin, voice) => {
   await agents(page);
   await pending();
   console.log("reconnected-pending");
-  for (let attempt = 0; attempt < 30; ++attempt) {
-    if (await read()) break;
-    await new Promise(resolve => setTimeout(resolve, 150));
+  for (const id of ids) {
+    await page.selectOption("#run-list", id);
+    let done = false;
+    for (let attempt = 0; attempt < 30; ++attempt) {
+      done = await read(id);
+      if (done) break;
+      await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    assert(done);
   }
-  assert.equal(await page.inputValue("#run-id"), id);
-  assert.equal(await output.locator("h3").innerText(), "Completed");
-  assert.equal(await output.locator("p").innerText(), "Amber");
-  await page.click("#run-recent");
-  await page.locator("#run-recent:enabled").waitFor();
-  assert.deepEqual(await page.locator("#run-list option").allTextContents(),
-    ["Choose a run", "Completed · " + id]);
+  await recent("Completed");
   console.log("recovered");
 
   const other = await page.context().newPage();
@@ -83,10 +97,17 @@ module.exports = async (page, origin, voice) => {
   await agents(other);
   await other.click("#run-recent");
   await other.getByText("No recent runs for this grant.", {exact: true}).waitFor();
-  await other.fill("#run-id", id);
-  await other.click("#run-result");
-  await other.locator("#run-status").filter({hasText: "Access denied for this pairing"}).waitFor();
-  assert.equal(await other.isVisible("#run-output"), false);
+  for (const id of ids) {
+    await other.fill("#run-id", id);
+    await other.click("#run-result");
+    await other.locator("#run-result:enabled").waitFor();
+    await other.locator("#run-status").filter({hasText: "Access denied for this pairing"}).waitFor();
+    assert.equal(await other.isVisible("#run-output"), false);
+  }
   assert.equal(await other.evaluate(() => window.results.length), 0);
   console.log("denied");
+  assert.equal((await lines.next()).value, "expired");
+  await page.fill("#run-id", ids[0]);
+  assert(await read(ids[0], true));
+  console.log("unavailable");
 };
