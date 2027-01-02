@@ -95,3 +95,24 @@ speech understanding or a model's decision to interrupt.
   Missing output times out. Check 1 kHz amplitude stays below 0.01 from
   the quiet check through 900 ms after new output begins, including a final
   200 ms of silence. This is a bounded observation.
+
+### Overlap and cutoff controls
+
+Each qualifying window also needs at least 50% of sample pairs above both
+absolute thresholds (0.005 input and 0.01 output), including the recent
+window before interruption. The disjoint control masks opposite 10 ms halves
+of the two **observer copies** from Chrome. Both frequency checks must still
+pass in three consecutive windows with zero joint activity. The graph and
+uplink stay unchanged. This case raises a deliberate Python exception while
+streaming and checks driver exit, fake session closure and fixture removal.
+The next case must bind the same port.
+
+To exclude natural exhaustion, the observer also records successful immediate
+source stops within 40 ms of the interruption. Require at least 60 ms of
+actual 1 kHz buffer content (amplitude above 0.1) scheduled to start at least
+40 ms after the cut and canceled before starting. This corroborates the
+rendered transition to silence. Scheduling alone cannot pass. A 65 ms opening
+tone must fail with zero such canceled audio. A separate late interruption
+waits for over 40 overlapping windows and six quiet windows and must fail
+the recent-overlap check. A stale-marker control deliberately inserts 1 kHz
+after the turn boundary before 2 kHz and must detect its return.

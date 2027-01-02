@@ -28,37 +28,60 @@ async def uplink(live):
                 return
 
 
-async def check(directory, correct):
+class ForcedExit(Exception):
+    """Exercise teardown while the browser is still streaming."""
+
+
+async def check(directory, case):
     live = LiveSession()
     provider = _provider(live)
-    async with browser(directory, tone(500, 8000, 16000), provider, "duplex") as (driver, transport):
+    async with browser(directory, tone(500, 8000, 16000), provider, "duplex", case) as (driver, transport):
         async def observed(expected):
             line = (await driver.stdout.readline()).decode().strip()
-            print(line, flush=True)
+            print(case, line, flush=True)
             assert line.split()[:1] == [expected], (expected, line)
 
         await uplink(live)
-        await live.push(_audio_message(tone(1000, 1200)))
+        await live.push(_audio_message(tone(1000, 65 if case == "short" else 1200)))
+        if case == "disjoint":
+            await observed("disjoint")
+            assert not transport.submissions
+            raise ForcedExit(driver, live)
         await observed("overlap")
+        if case == "late":
+            await observed("ended")
         while not live.uplink.empty():
             live.uplink.get_nowait()
         await uplink(live)
         await live.push(_audio_message(b"", interrupted=True))
+        if case in ("short", "late"):
+            await observed("insufficient")
+            assert not transport.submissions
+            return
         await observed("quiet")
         await live.push(_audio_message(tone(1000, 240)))
         await observed("guard")
         await live.push(_audio_message(tone(1000, 60), turn_complete=True))
-        await live.push(_audio_message(tone(2000 if correct else 3000, 300), turn_complete=True))
-        await observed("next" if correct else "wrong")
+        if case == "stale":
+            await live.push(_audio_message(tone(1000, 120)))
+        hz = 3000 if case == "wrong" else 2000
+        await live.push(_audio_message(tone(hz, 300), turn_complete=True))
+        await observed(case)
         assert provider.suppressed_audio_chunks == 2
     assert not transport.submissions
 
 
 async def main():
-    for correct in (False, True):
+    for case in ("disjoint", "short", "late", "stale", "wrong", "next"):
         with tempfile.TemporaryDirectory() as state:
             async with asyncio.timeout(20):
-                await check(Path(state), correct)
+                try:
+                    await check(Path(state), case)
+                except ForcedExit as exc:
+                    driver, live = exc.args
+                    assert case == "disjoint" and driver.returncode == 0 and live.closed
+                    print("forced cleanup passed", flush=True)
+        assert not Path(state).exists()
 
 
 if __name__ == "__main__":
