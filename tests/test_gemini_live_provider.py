@@ -6,6 +6,7 @@ from pathlib import Path
 import traceback
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from avi.core.voice_delegation import DELEGATE_TOOL, RESULT_TOOL
 from avi.main import resolve_browser_dir
@@ -145,6 +146,95 @@ async def _events_until_quiet(provider, limit=8):
         if event.kind in {"turn_complete", "error", "interrupted", "tool_call"}:
             break
     return found
+
+
+class DuplexSmokeTests(unittest.IsolatedAsyncioTestCase):
+    async def probe(self, mode):
+        session = FakeSession()
+        provider = _provider(session)
+        submit = provider._submit_text
+        cancel = provider.cancel_response
+
+        def decode(**flags):
+            provider._handle_message(_Message(server_content=_Content([], **flags)))
+
+        async def submit_text(text):
+            await submit(text)
+            if mode == "early":
+                decode(interrupted=True)
+            if mode == "silent":
+                decode(turn_complete=True)
+            else:
+                provider._handle_message(_audio_message(_pcm(100, 480)))
+
+        send = session.send_client_content
+
+        async def send_content(**kwargs):
+            await send(**kwargs)
+            if mode == "race" and kwargs["turns"] is None:
+                decode(interrupted=True)
+
+        session.send_client_content = send_content
+
+        async def cancel_response():
+            if mode != "noop":
+                await cancel()
+            if mode in ("server", "unfinished"):
+                decode(interrupted=True)
+            if mode == "unfinished":
+                return
+            decode(turn_complete=True)
+
+        provider._submit_text = submit_text
+        provider.cancel_response = cancel_response
+        plan = SimpleNamespace(status=SmokeStatus.READY, model="mock", api_key=None)
+        with (
+            patch("avi.providers.gemini_live.plan_smoke", return_value=plan),
+            patch("avi.providers.gemini_live.GeminiLiveProvider", return_value=provider),
+        ):
+            timeout = 0.1 if mode == "unfinished" else 1
+            report = await run_duplex_roundtrip({}, timeout_s=timeout)
+        self.assertEqual(report.saw_turn_complete, mode != "unfinished", report.reason)
+        self.assertEqual(report.cancel_sent, (None, True) in session.turns)
+        self.assertIsNone(report.cancel_accepted)
+        return report
+
+    async def test_normal_completion(self):
+        for mode in ("noop", "local"):
+            with self.subTest(mode=mode):
+                report = await self.probe(mode)
+                self.assertEqual(report.status, "failed")
+                self.assertIn("send" if mode == "noop" else "server", report.reason)
+                self.assertTrue(report.cancel_attempted)
+                self.assertFalse(report.saw_server_interruption)
+
+    async def test_decoded_interruption(self):
+        report = await self.probe("server")
+        self.assertEqual(report.status, "passed", report.reason)
+        self.assertTrue(report.cancel_sent)
+        self.assertTrue(report.saw_server_interruption)
+
+
+    async def test_missing_completion(self):
+        report = await self.probe("unfinished")
+        self.assertEqual(report.status, "failed")
+        self.assertTrue(report.server_interruption_after_send)
+        self.assertIn("TimeoutError", report.reason)
+
+    async def test_unrelated_interruption(self):
+        for mode in ("early", "race"):
+            with self.subTest(mode=mode):
+                report = await self.probe(mode)
+                self.assertEqual(report.status, "failed")
+                self.assertTrue(report.cancel_sent)
+                self.assertTrue(report.saw_server_interruption)
+                self.assertFalse(report.server_interruption_after_send)
+
+    async def test_no_audio(self):
+        report = await self.probe("silent")
+        self.assertEqual(report.status, "failed")
+        self.assertFalse(report.cancel_attempted)
+        self.assertIsNone(report.first_audio_ms)
 
 
 class ResamplerTests(unittest.TestCase):
@@ -896,7 +986,9 @@ class ProviderContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(duplex.uplink_bytes, 0)
         self.assertGreater(duplex.downlink_bytes, 0)
         self.assertIsNotNone(duplex.first_audio_ms)
-        self.assertTrue(duplex.cancel_accepted)
+        self.assertIsNone(duplex.cancel_accepted)
+        self.assertTrue(duplex.cancel_sent)
+        self.assertTrue(duplex.server_interruption_after_send)
         self.assertEqual(duplex.cancel_signal, CANCEL_SIGNAL)
         handshake = await run_tool_handshake(os.environ)
         self.assertEqual(handshake.status, "passed", handshake.reason)

@@ -43,8 +43,7 @@ logger = logging.getLogger(__name__)
 AVIP_SAMPLE_RATE_HZ = INPUT_SAMPLE_RATE_HZ
 TOOL_NAME = "avi_ack"
 # There is no Live RPC named cancel_response. This client content message
-# is the interrupt the adapter sends. A credentialed smoke can confirm the
-# selected model accepts it; this module does not embed a model id.
+# is the adapter signal. Its send does not establish server acceptance.
 CANCEL_SIGNAL = "send_client_content(turns=None, turn_complete=True)"
 _TOOL_BEHAVIORS = frozenset({"BLOCKING", "NON_BLOCKING"})
 _MAX_UPLINK_CHUNKS = 8
@@ -77,7 +76,11 @@ class DuplexReport:
     first_audio_ms: int | None = None
     saw_turn_complete: bool = False
     cancel_signal: str | None = None
-    cancel_accepted: bool | None = None
+    cancel_accepted: bool | None = None  # No correlated acknowledgement.
+    cancel_attempted: bool = False
+    cancel_sent: bool = False
+    saw_server_interruption: bool = False
+    server_interruption_after_send: bool = False
 
 
 @dataclass(frozen=True)
@@ -991,11 +994,8 @@ async def run_duplex_roundtrip(
 
     Skips when ``GEMINI_API_KEY`` is unset. The spoken turn is text because
     this process has no microphone fixture. Uplink PCM is silence on the same
-    session, sent before that turn.     The report stores byte counts and latency,
-    not audio, the key, or a resumption handle. After the first audio event it
-    sends ``CANCEL_SIGNAL`` so a credentialed run can see that the interrupt
-    was accepted. Later audio from that generation is suppressed until
-    ``turn_complete``.
+    session, sent before that turn. A pass records event order only.
+    Server interruptions carry no correlation to a particular cancel.
     """
 
     try:
@@ -1008,9 +1008,10 @@ async def run_duplex_roundtrip(
     downlink = 0
     first_ms: int | None = None
     saw_turn = False
-    reason = "live duplex completed"
+    reason = "observed audio, cancel send, server interruption and turn_complete"
     status = "passed"
-    cancel_accepted = False
+    attempted = sent = False
+    saw_server = server_after_send = False
     loop = asyncio.get_running_loop()
     try:
         async with asyncio.timeout(timeout_s):
@@ -1024,14 +1025,25 @@ async def run_duplex_roundtrip(
             )
             async for event in provider.events():
                 if event.kind == "audio" and type(event.payload) is bytes:
+                    if not event.payload:
+                        continue
                     if first_ms is None:
                         first_ms = int((loop.time() - started) * 1000)
                     downlink += len(event.payload)
-                    if not cancel_accepted:
+                    if not attempted:
+                        attempted = True
                         await provider.cancel_response()
-                        cancel_accepted = True
-                elif event.kind == "interrupted":
-                    continue
+                elif event.kind == "interrupted" and isinstance(event.payload, Mapping):
+                    source = event.payload.get("source")
+                    if source == "server":
+                        saw_server = True
+                        server_after_send = sent
+                    elif (
+                        attempted
+                        and source == "cancel"
+                        and event.payload.get("signal") == CANCEL_SIGNAL
+                    ):
+                        sent = True
                 elif event.kind == "turn_complete":
                     saw_turn = True
                     break
@@ -1048,12 +1060,18 @@ async def run_duplex_roundtrip(
         reason = redact(f"{type(exc).__name__}: {exc}", provider._secret)
     finally:
         await provider.close()
-    if status == "passed" and not cancel_accepted:
-        status = "failed"
-        reason = "cancel signal was not sent"
-    elif status == "passed" and (not saw_turn or downlink <= 0):
-        status = "failed"
-        reason = "duplex turn ended without downlink audio"
+    if status == "passed":
+        for observed, failure in (
+            (downlink > 0, "no downlink audio"),
+            (sent, "no cancel send evidence"),
+            (saw_server, "no server interruption observed"),
+            (server_after_send, "server interruption only observed before cancel send evidence"),
+            (saw_turn, "missing turn_complete"),
+        ):
+            if not observed:
+                status = "failed"
+                reason = failure
+                break
     return DuplexReport(
         status=status,
         reason=reason,
@@ -1063,7 +1081,10 @@ async def run_duplex_roundtrip(
         first_audio_ms=first_ms,
         saw_turn_complete=saw_turn,
         cancel_signal=CANCEL_SIGNAL,
-        cancel_accepted=cancel_accepted,
+        cancel_attempted=attempted,
+        cancel_sent=sent,
+        saw_server_interruption=saw_server,
+        server_interruption_after_send=server_after_send,
     )
 
 
