@@ -18,6 +18,7 @@ from avi.agents.hermes_durable import HermesDurableBackend
 from avi.core.voice_delegation import DELEGATE_TOOL
 from avi.local_gateway import open_runtime
 from avi.main import app
+from avi.pairing import Pairing
 from test_jev27_hermes_adapter import FakeHermesTransport
 from test_voice_gateway_delegation import DelegatingProvider
 
@@ -133,9 +134,13 @@ async def browser(directory, payload, provider, *args):
             queries=[QUERY], read_only=False, grant_seconds=60,
         ) as runtime:
             application.state.durable_runtime = runtime
+            if args == ("reconnect",):
+                application.state.pairing = Pairing(directory, runtime.credentials, 60)
             try:
                 yield
             finally:
+                if args == ("reconnect",):
+                    del application.state.pairing
                 del application.state.durable_runtime
 
     server = uvicorn.Server(uvicorn.Config(app, host=HOST, port=8000, log_level="warning",
