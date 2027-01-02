@@ -116,3 +116,26 @@ tone must fail with zero such canceled audio. A separate late interruption
 waits for over 40 overlapping windows and six quiet windows and must fail
 the recent-overlap check. A stale-marker control deliberately inserts 1 kHz
 after the turn boundary before 2 kHz and must detect its return.
+
+### Pending task recovery in the same tab
+
+With the same Chrome, Playwright and Python prerequisites and loopback port
+8000 free, run `PYTHONPATH=src python tests/browser_reconnect.py` from the
+checkout. The muted browser uses a generated 500 Hz file. After the fake
+Live session receives the tone, it requests two distinct delegations. The test checks
+Running in Agents, closes both legs of the routed voice WebSocket without
+clicking End, and waits for the visible disconnect notice.
+
+The same paired page uses Find my runs and Read result over fresh control
+connections. Both IDs must show Accepted and Running with null results
+before and after the drop. Only then can the fake executor finish both runs.
+The test compares gateway replies with the visible result heading and detail.
+It expects Completed with Amber for one ID and Ended · No result for the
+other. A separate pairing must see empty history and be denied both IDs.
+Advancing only the disposable store clock past retention must change the
+first lookup to Ended · Result unavailable. All three terminal replies have
+state `completed`. The gateway does not specify whether a result was required.
+
+The test requires exactly one submission per ID through gateway shutdown.
+It exercises manual task recovery without voice-session resumption, speech
+recognition or audible readback.

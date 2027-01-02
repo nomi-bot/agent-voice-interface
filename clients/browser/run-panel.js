@@ -33,8 +33,10 @@ function describeResult(run) {
   if (run.state === "failed") return ["Failed", "The task failed."];
   if (run.state === "cancelled") return ["Cancelled", "The task was cancelled."];
   if (run.state === "completed") {
-    return ["Completed", run.result ?? (run.retained
-      ? "This run ended without a result." : "There is no retained result for this run.")];
+    if (run.result != null) return ["Completed", run.result];
+    return run.retained
+      ? ["Ended · No result", "This run ended without a result."]
+      : ["Ended · Result unavailable", "There is no retained result for this run."];
   }
   if (run.expired) return ["Accepted · Time limit reached", UNKNOWN];
   return ["Accepted", `${STATES.get(run.state)}. Read the result again later.`];

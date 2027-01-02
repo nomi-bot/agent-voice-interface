@@ -19,8 +19,12 @@ async function run() {
     await context.grantPermissions(["microphone"], {origin});
     await context.route("**/*", route =>
       new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+    let voice;
     await context.routeWebSocket(/.*/, socket => {
-      if (socket.url() === "ws://127.0.0.1:8000/ws/avip") socket.connectToServer();
+      if (socket.url() === "ws://127.0.0.1:8000/ws/avip") {
+        const server = socket.connectToServer();
+        voice ??= {socket, server};
+      }
       else socket.close();
     });
     const page = await context.newPage();
@@ -40,6 +44,11 @@ async function run() {
         }
       };
     });
+    if (process.argv[3] === "reconnect") {
+      await require("./browser-reconnect.cjs")(page, origin, () => voice);
+      assert.deepEqual(errors, []);
+      return;
+    }
     const duplex = process.argv[3] === "duplex";
     if (duplex) await require("./browser-duplex.cjs").install(page);
     await page.goto(origin + "/voice");
