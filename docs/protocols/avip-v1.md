@@ -50,12 +50,48 @@ generation is cut off:
 
 `protocol` is the AVIP version. `generation` is the playback generation to
 flush. Audio that arrives after the message is the next generation and must
-still play. The message has no PCM and no provider fields. Other proposed
-control types are session.end, playback.stop, response.cancel and
-agent.run.cancel; proposed events include transcript.delta and
-agent.run.status. Those other messages are not implemented. After a session
-is ready, a client JSON object whose type is not `session.start` returns
-`unsupported_message_type` and leaves the ready session in place.
+still play. The message has no PCM and no provider fields.
+
+### Ordered response audio
+
+The optional boolean `ordered_response_audio` is echoed in `session.ready`
+only when requested and both `audio_output` and `response_cancel` are negotiated.
+The gateway applies the same ordering to older targeted clients without
+sending them the new flag. The optional boolean `response_generation`
+requires ordered response audio. When negotiated, every `response.started`
+carries the gateway's current nonnegative integer `generation`. Older clients
+receive the original start envelope.
+
+The browser requests both flags. If targeted cancellation is accepted
+without either guarantee, the browser closes before streaming or task
+authentication. It has already acquired the microphone track and releases
+it on rejection. Sessions without targeted cancellation retain their
+existing audio path.
+
+Sending a cancel suppresses local playback immediately. It does not
+advance the gateway generation. If normal completion wins the race,
+the next response can still use generation 0. If cancellation wins,
+the next start identifies the advanced generation even if an earlier
+flush was delayed. Only a flush matching the current generation stops
+that generation. Without the generation on start, those cases can produce
+indistinguishable interruption messages.
+
+For targeted sessions, `response.started` identifies the next reply with a
+strictly increasing session-local integer `response_id`. An ordinary
+`response.ended` marks provider completion. Accepted PCM can still follow it.
+The gateway finishes sending that tail before the next start, preserving
+the playback generation and pacing horizon. This is a transport boundary,
+not confirmation of audible playback. PCM carries no response ID, so a
+client cannot repair out-of-order audio from a legacy gateway.
+
+A targeted `response.cancel` carries the current `response_id`. Cancellation,
+barge-in or supersession of an unfinished reply can discard unsent audio
+and emit `response.interrupted` for the retired generation. A cancellation
+crossing completion can flush that reply until the next start. None of
+these controls cancels an agent task. While draining, later provider
+events wait behind the next reply, but inbound controls and microphone
+uplink remain independent. Disconnect cancels the wait. A send or drain
+timeout closes the session with code 1013.
 
 ## Initial session handshake contract
 

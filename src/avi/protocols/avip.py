@@ -78,6 +78,8 @@ class Capabilities:
     response_cancel: bool = False
     durable_runs: bool = False
     durable_run_discovery: bool = False
+    ordered_response_audio: bool = False
+    response_generation: bool = False
 
 
 _CAPABILITY_NAMES = tuple(field.name for field in fields(Capabilities))
@@ -164,6 +166,10 @@ def negotiate_capabilities(requested: Capabilities, available: Capabilities) -> 
     if not accepted["audio_output"]:
         accepted["response_cancel"] = False
         accepted["playback_truncation_notice"] = False
+    if not accepted["response_cancel"]:
+        accepted["ordered_response_audio"] = False
+    if not accepted["ordered_response_audio"]:
+        accepted["response_generation"] = False
     if not accepted["durable_runs"]:
         accepted["durable_run_discovery"] = False
     return Capabilities(**accepted)
@@ -194,7 +200,8 @@ def session_ready(start: SessionStart, session_id: str, available: Capabilities)
     """
     capabilities = asdict(negotiate_capabilities(start.capabilities, available))
     for extension in ("durable_runs", "durable_run_discovery", "response_cancel",
-                      "voice_path_report", "playback_truncation_notice"):
+                      "voice_path_report", "playback_truncation_notice", "ordered_response_audio",
+                      "response_generation"):
         if not capabilities[extension]:
             del capabilities[extension]
     return {

@@ -44,6 +44,8 @@ class DownlinkPacer:
         self._sleeper = asyncio.sleep if sleeper is None else sleeper
         self._pending = bytearray()
         self._audio_ready = asyncio.Event()
+        self._drained = asyncio.Event()
+        self._drained.set()
         self._inflight_bytes = 0
         self._deadline_us = 0
         self._turn_truncated = False
@@ -70,23 +72,29 @@ class DownlinkPacer:
         if accepted:
             self._pending.extend(memoryview(payload)[:accepted])
             self.max_backlog_bytes = max(self.max_backlog_bytes, self.backlog_bytes())
+            self._drained.clear()
             self._audio_ready.set()
         # Keep a contiguous prefix. Admitting later chunks would splice speech.
         self._turn_truncated = accepted < len(payload)
         return self._turn_truncated
 
-    async def _interrupt(self) -> None:
+    async def drain(self) -> None:
+        """Wait for accepted PCM to finish sending or its generation to be retired."""
+        await self._drained.wait()
+
+    async def interrupt(self) -> None:
         flushed = self.generation
         self.generation += 1
         self._pending.clear()
         self._audio_ready.clear()
         self._deadline_us = 0
         self._turn_truncated = False
+        self._drained.set()
         await self._send_json(response_interrupted(flushed))
 
     async def interrupt_if_buffered(self) -> None:
         if self.backlog_bytes() or self._deadline_us > self._now_us():
-            await self._interrupt()
+            await self.interrupt()
 
     async def _wait_room(self, generation: int, duration_us: int) -> int | None:
         while generation == self.generation:
@@ -118,6 +126,8 @@ class DownlinkPacer:
                         self._deadline_us = max(deadline, self._now_us()) + duration_us
             finally:
                 self._inflight_bytes = 0
+            if not self._pending:
+                self._drained.set()
 
     async def _read_events(
         self,
@@ -131,7 +141,7 @@ class DownlinkPacer:
                     if self._report_truncation:
                         await self._send_json({"protocol": PROTOCOL, "type": "response.audio_truncated"})
             elif event.kind == "interrupted":
-                await self._interrupt()
+                await self.interrupt()
             else:
                 if event.kind == "turn_complete":
                     self._turn_truncated = False

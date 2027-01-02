@@ -612,6 +612,8 @@ async function startSession() {
             audio_input: true,
             audio_output: true,
             response_cancel: true,
+            ordered_response_audio: true,
+            response_generation: true,
             playback_truncation_notice: true,
             voice_path_report: true,
             robot_actions: false,
@@ -648,7 +650,9 @@ async function startSession() {
     });
   } catch (error) {
     if (voice !== session || ending || finished) return;
-    if (error?.code === "task_authorization_failed") {
+    if (error?.message === "ordered_response_audio_required") {
+      setNotice("Gateway update required", "This gateway cannot confirm reply order and playback generation. Update AVI and reconnect.");
+    } else if (error?.code === "task_authorization_failed") {
       if (attempt.usingPair) {
         if (pairedGrant) forgetPair("Pairing lost.");
         setNotice("Task authorization failed", "Select Start session for voice only, or reopen the desktop launcher to pair again.");

@@ -576,6 +576,147 @@ await check("playback-buffer-drops-past-eight-frames", async () => {
   assert.equal(sent.length, 8);
 });
 
+for (const [version, extensions] of [["legacy", {}], ["ordering-only", {ordered_response_audio: true}]]) {
+  await check("refuse-" + version + "-targeted-playback-before-streaming", async () => {
+    const client = liveClient();
+    client.started = false;
+    Object.assign(client.capabilities, {response_cancel: true, ordered_response_audio: true, response_generation: true});
+    const ctx = boot({client, connect: async lease => {
+      lease.adopt(client);
+      const ready = client.start();
+      client._push(JSON.stringify({protocol: "avip/1", type: "session.ready",
+        request_id: client.requestId, capabilities: readyCapabilities({response_cancel: true, ...extensions})}));
+      return {client, ready: await ready};
+    }});
+    await assert.rejects(ctx.start, /ordered_response_audio_required/);
+    assert.equal(client.state, "closed");
+    assert.equal(ctx.audio.speaker, null);
+    assert.equal(ctx.media.created[0].stopped, true);
+    assert.equal(client.writes.length, 1);
+  });
+}
+
+async function cancellableVoice() {
+  const client = liveClient();
+  client.started = false;
+  client.capabilities.response_cancel = true;
+  client.capabilities.ordered_response_audio = true;
+  client.capabilities.response_generation = true;
+  const event = (type, fields) => client._push(JSON.stringify({protocol: "avip/1", type, ...fields}));
+  const ctx = boot({client, connect: async () => {
+    const ready = client.start();
+    event("session.ready", {request_id: client.requestId, capabilities: client.capabilities});
+    return {client, ready: await ready};
+  }});
+  await ctx.start;
+  assert.equal(client.responseCancel, true);
+  assert.equal(JSON.parse(client.writes.shift()).type, "session.start");
+  return {...ctx, event};
+}
+
+await check("interrupt-silences-the-reply-before-provider-confirmation", async () => {
+  const ctx = await cancellableVoice();
+  const {client, voice, audio, event} = ctx;
+  try {
+    event("response.started", {response_id: 0, generation: 0});
+    pushDownlink(client);
+    pushDownlink(client);
+    await flush();
+    assert.equal(audio.played.length, 2);
+    voice.cancelResponse();
+    assert.equal(audio.stopped, 2);
+    assert.equal(audio.speaker.depthFrames(), 0);
+    assert.deepEqual(client.writes.map(JSON.parse), [
+      {protocol: "avip/1", type: "response.cancel", response_id: 0},
+    ]);
+    pushDownlink(client);
+    audio.samples(new Float32Array(320), 16000);
+    await flush();
+    assert.equal(audio.played.length, 2);
+    assert.equal(client.sequence, 1);
+    assert.equal(voice.playbackHalted, false);
+    event("response.ended", {response_id: 0});
+    event("response.interrupted", {generation: 0});
+    event("response.started", {response_id: 1, generation: 1});
+    pushDownlink(client);
+    await flush();
+    assert.equal(audio.played.length, 3);
+    assert.equal(voice.activeResponseId, 1);
+  } finally {
+    await voice.stop();
+  }
+});
+
+await check("normal-response-end-does-not-advance-playback-generation", async () => {
+  const ctx = await cancellableVoice();
+  const {client, voice, audio, event} = ctx;
+  try {
+    event("response.started", {response_id: 1, generation: 0});
+    event("response.ended", {response_id: 1});
+    pushDownlink(client); // The normal tail follows provider completion.
+    event("response.started", {response_id: 2, generation: 0});
+    pushDownlink(client);
+    await flush();
+    assert.equal(audio.played.length, 2);
+    assert.equal(audio.stopped, 0);
+    event("response.interrupted", {generation: 0});
+    await flush();
+    assert.equal(audio.stopped, 2);
+    assert.equal(voice.activeResponseId, null);
+  } finally {
+    await voice.stop();
+  }
+});
+
+for (const scenario of ["duplicate-start", "late-confirmation", "no-confirmation", "send-error", "split-confirmation"]) {
+  await check("interrupt-" + scenario, async () => {
+    const ctx = await cancellableVoice();
+    const {client, voice, audio, event} = ctx;
+    const start = (response_id, generation = 0) => event("response.started", {response_id, generation});
+    const interrupt = generation => event("response.interrupted", {generation});
+    try {
+      start(0);
+      pushDownlink(client);
+      await flush();
+      if (scenario === "send-error") {
+        const send = client.socket.send;
+        client.socket.send = () => { throw new Error("send failed"); };
+        assert.throws(() => voice.cancelResponse(), /send failed/);
+        client.socket.send = send;
+      } else {
+        voice.cancelResponse();
+      }
+      assert.equal(audio.stopped, 1);
+      if (scenario === "duplicate-start") start(0);
+      pushDownlink(client);
+      await flush();
+      voice.cancelResponse();
+      assert.equal(client.writes.length, scenario === "send-error" ? 0 : 1);
+      assert.equal(audio.played.length, 1);
+      const failed = scenario === "send-error";
+      if (failed || scenario === "split-confirmation") event("response.ended", {response_id: 0});
+      start(7, failed ? 0 : 1);
+      pushDownlink(client);
+      await flush();
+      if (!failed && scenario !== "no-confirmation") {
+        event("response.ended", {response_id: 0});
+        interrupt(0);
+        interrupt(0);
+        start(0);
+        await flush();
+      }
+      assert.equal(audio.stopped, 1);
+      assert.equal(voice.activeResponseId, 7);
+      assert.equal(audio.played.length, 2);
+      interrupt(failed ? 0 : 1);
+      await flush();
+      assert.equal(audio.stopped, 2);
+    } finally {
+      await voice.stop();
+    }
+  });
+}
+
 await check("interrupt-flushes-only-the-current-generation", async () => {
   const stopped = [];
   let now = 0;

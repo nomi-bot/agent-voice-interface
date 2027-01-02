@@ -29,7 +29,7 @@ class VoiceProvider(Protocol):
 
 @runtime_checkable
 class TargetedResponseCancellation(Protocol):
-    """Providers label audible events with a session-local response ID."""
+    """Audio and terminal events share a strictly increasing per-response integer ID within a session."""
 
     async def cancel_response_if_current(self, response_id: int) -> None: ...
 

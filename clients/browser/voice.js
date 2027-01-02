@@ -406,7 +406,9 @@ export class BrowserVoice {
     this.microphoneMuted = false;
     this.playbackHalted = false;
     this.playbackGeneration = 0;
+    this.lastResponseId = -1;
     this.activeResponseId = null;
+    this.waitingForNextResponse = false;
     this._closing = false;
     this._shutdownDone = false;
     this._reader = null;
@@ -715,7 +717,7 @@ export class BrowserVoice {
       this._touchStats();
       return;
     }
-    if (this.playbackHalted || !this.speaker) {
+    if (this.playbackHalted || this.waitingForNextResponse || !this.speaker) {
       this._touchStats();
       return;
     }
@@ -763,11 +765,22 @@ export class BrowserVoice {
         if (this.client.responseCancel && message?.protocol === "avip/1"
             && Number.isSafeInteger(message.response_id) && message.response_id >= 0) {
           if (message.type === "response.started") {
+            if (message.response_id <= this.lastResponseId) continue;
+            // Local suppression says nothing about which generation the
+            // gateway retired. Only a start or flush can advance it.
+            if (!Number.isSafeInteger(message.generation) || message.generation < this.playbackGeneration) {
+              await this._shutdown("disconnected", {message: "invalid_response_generation"});
+              return;
+            }
+            if (message.generation > this.playbackGeneration) this.speaker?.stop();
+            this.playbackGeneration = message.generation;
+            this.lastResponseId = message.response_id;
+            this.waitingForNextResponse = false;
             this.activeResponseId = message.response_id;
             this._touchStats();
             continue;
           }
-          if (message.type === "response.ended" && message.response_id === this.activeResponseId) {
+          if (message.type === "response.ended" && message.response_id === this.lastResponseId) {
             this.activeResponseId = null;
             this._touchStats();
             continue;
@@ -779,6 +792,10 @@ export class BrowserVoice {
           );
           this.playbackGeneration = applied.generation;
           if (applied.flushed) {
+            if (this.client.responseCancel) {
+              this.activeResponseId = null;
+              this.waitingForNextResponse = true;
+            }
             this.onStatus("playback-interrupted", {generation: message.generation});
           }
           continue;
@@ -793,9 +810,14 @@ export class BrowserVoice {
 
   cancelResponse() {
     if (!this.running || this.activeResponseId === null) return;
-    this.client.cancelResponse(this.activeResponseId);
+    const target = this.activeResponseId;
+    // PCM has no response ID. Ignore in-flight frames until the next response.started.
+    this.waitingForNextResponse = true;
+    this.speaker?.stop();
+    this.onLevel?.("output", 0);
     this.activeResponseId = null;
     this._touchStats();
+    this.client.cancelResponse(target);
   }
 
   setMicrophoneMuted(muted) {
